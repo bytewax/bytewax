@@ -60,8 +60,9 @@ def tmp_topic_name(request) -> str:
 def create_topic(topic_name: str) -> None:
     client = AdminClient(config)
     for fut in client.create_topics(
-        # 3 partitions.
-        [NewTopic(topic_name, 3)],
+        # 3 partitions. Brokers before Kafka 2.4 need an explicit
+        # replication factor.
+        [NewTopic(topic_name, 3, 1)],
         operation_timeout=5.0,
     ).values():
         # Surface creation errors instead of timing out below.
