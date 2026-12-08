@@ -1,11 +1,59 @@
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from bytewax.operators.windowing import (
     UTC_MAX,
     UTC_MIN,
+    EventClock,
     _EventClockLogic,
 )
 from bytewax.testing import TimeTestingGetter
+
+
+@pytest.mark.parametrize("skew_seconds", [-60, 60])
+def test_notification_follows_event_watermark(skew_seconds: int) -> None:
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    source = TimeTestingGetter(start)
+    clock = EventClock(lambda ts: ts, timedelta(seconds=2), now_getter=source.get)
+    logic = clock.build(None)
+    event_time = start + timedelta(seconds=skew_seconds)
+    logic.on_item(event_time)
+
+    # An ordered window can process the queued event after the two-second wait.
+    assert logic.to_system_utc(event_time) == start + timedelta(seconds=2)
+    # A session close point is a further fifteen seconds ahead in event time.
+    close_time = event_time + timedelta(seconds=15)
+    wake = start + timedelta(seconds=17)
+    assert logic.to_system_utc(close_time) == wake
+
+    source.advance(timedelta(seconds=3))
+    resumed = clock.build(logic.snapshot())
+    resumed.on_item(event_time - timedelta(seconds=10))
+    assert resumed.to_system_utc(close_time) == wake
+    source.advance(timedelta(seconds=14))
+    assert resumed.on_notify() == close_time
+
+
+def test_custom_notification_receives_event_timestamp() -> None:
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    clock = EventClock(
+        lambda ts: ts,
+        timedelta(seconds=2),
+        now_getter=lambda: start,
+        to_system_utc=lambda ts: ts + timedelta(hours=1),
+    )
+    logic = clock.build(None)
+    event_time = start - timedelta(minutes=1)
+    logic.on_item(event_time)
+    assert logic.to_system_utc(event_time) == event_time + timedelta(hours=1)
+
+
+def test_notification_beyond_last_system_time() -> None:
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    clock = EventClock(lambda ts: ts, timedelta.max, now_getter=lambda: start)
+    logic = clock.build(None)
+    logic.on_item(start)
+    assert logic.to_system_utc(UTC_MAX) is None
 
 
 def test_watermark_starts_at_beginning_of_time() -> None:
