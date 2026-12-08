@@ -304,7 +304,17 @@ class _EventClockLogic(ClockLogic[V, _EventClockState]):
 
     @override
     def to_system_utc(self, timestamp: datetime) -> Optional[datetime]:
-        return self.to_system(timestamp)
+        if self.to_system is not _identity:
+            return self.to_system(timestamp)
+
+        # The watermark advances one second per system second from this anchor.
+        remaining = timestamp - self.state.watermark_base
+        try:
+            return self.state.system_time_of_max_event + remaining
+        except OverflowError:
+            # A future deadline outside datetime's range cannot wake us.
+            # A deadline before the start of time is already due.
+            return None if remaining > ZERO_TD else UTC_MIN
 
     @override
     def snapshot(self) -> _EventClockState:
@@ -398,7 +408,8 @@ class EventClock(Clock[V, _EventClockState]):
         know when to wake up to run window close logic. If `None` is
         returned, the runtime will not wake up to close windows and
         will depend on new items or EOF to trigger any closes.
-        Defaults to passing through the timestamp.
+        By default, the clock schedules a wake when its watermark reaches
+        the given timestamp, accounting for the wait and event-time skew.
 
     """
 
