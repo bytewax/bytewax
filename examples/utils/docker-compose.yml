@@ -13,7 +13,7 @@ services:
       - -c
       - |
         /opt/kafka/bin/kafka-storage.sh format --standalone --ignore-formatted \
-          -t "$$(/opt/kafka/bin/kafka-storage.sh random-uuid)" \
+          -t "$${KAFKA_CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}" \
           -c /etc/kafka/server.properties &&
         exec /opt/kafka/bin/kafka-server-start.sh /etc/kafka/server.properties
     healthcheck:
