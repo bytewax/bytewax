@@ -263,10 +263,6 @@ jobs:
         python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     runs-on: windows-latest
     steps:
-      - uses: ilammy/msvc-dev-cmd@v1
-      - shell: cmd
-        run: |
-          set PATH=%PATH%;%wix%bin;"%WindowsSdkVerBinPath%"\x86
       - uses: actions/checkout@v5
       - uses: actions/cache@v5
         with:
