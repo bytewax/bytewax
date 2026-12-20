@@ -28,7 +28,7 @@ class RecoveryConfig:
     :arg db_dir: Local filesystem directory to search for recovery
         database partitions.
 
-    :type db_dir: pathlib.Path
+    :type db_dir: typing.Union[str, pathlib.Path]
 
     :arg backup_interval: Amount of system time to wait to permanently
         delete a state snapshot after it is no longer needed. You
