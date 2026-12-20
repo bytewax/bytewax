@@ -1,47 +1,125 @@
 name: CD
 
 on:
+  push:
+    tags:
+      # Release-candidate tag pushes (strict PEP 440 pre-release, e.g. v0.22.0rc1)
+      # build and publish PyPI wheels only. Final releases still require
+      # publishing a GitHub Release.
+      - 'v[0-9]*.[0-9]*.[0-9]*rc[0-9]*'
   release:
     types:
     - published
 
 jobs:
-  build-wheels:
+  # Release-candidate (RC) client-safety invariants — clients MUST NEVER
+  # auto-update to an RC:
+  # 1. Tag pushes only accept strict PEP 440 pre-release tags (`vX.Y.ZrcN`,
+  #    N >= 1), which pip/uv/poetry ignore by default unless explicitly pinned
+  #    (`bytewax==X.Y.ZrcN`) or `--pre` is passed.
+  # 2. Pre-release / RC runs publish ONLY PyPI wheels. `check-pypi` and
+  #    `publish-docker-hub` are skipped so Docker `:latest` / `:latest-python*`
+  #    tags can never move to an RC.
+  # 3. Tag pushes do not create a GitHub Release, so `releases/latest` stays on
+  #    the last stable release. If a GitHub Release is later published for an RC
+  #    tag, CD skips the duplicate run.
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-latest
     if: "startsWith(github.ref, 'refs/tags/')"
+    outputs:
+      should-run: ${{ steps.get-info.outputs.should-run }}
+      is-prerelease: ${{ steps.get-info.outputs.is-prerelease }}
+      bytewax-version: ${{ steps.get-info.outputs.bytewax-version }}
+      cargo-version: ${{ steps.get-info.outputs.cargo-version }}
+      version-image-tag: ${{ steps.get-info.outputs.version-image-tag }}
+      latest-image-tag: ${{ steps.get-info.outputs.latest-image-tag }}
+    steps:
+      - name: Get Version and Tags
+        id: get-info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.ref_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          REPOSITORY=bytewax/bytewax
+          RC_REGEX='^v([0-9]+\.[0-9]+\.[0-9]+)rc([1-9][0-9]*)$'
+          PRERELEASE_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(a|b|rc|dev)[0-9]+$'
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [[ ! "$TAG_NAME" =~ $RC_REGEX ]]; then
+              echo "::error::Tag push CD only accepts strict PEP 440 RC tags matching vX.Y.ZrcN (N >= 1), got '${TAG_NAME}'."
+              exit 1
+            fi
+            BASE_VERSION="${BASH_REMATCH[1]}"
+            RC_NUM="${BASH_REMATCH[2]}"
+            BYTEWAX_VERSION="${BASE_VERSION}rc${RC_NUM}"
+            CARGO_VERSION="${BASE_VERSION}-rc.${RC_NUM}"
+            SHOULD_RUN="true"
+            IS_PRERELEASE="true"
+          else
+            if [[ "$TAG_NAME" =~ $RC_REGEX ]]; then
+              echo "::notice::RC tag '${TAG_NAME}' is published automatically on tag push; skipping duplicate CD run for GitHub Release."
+              echo "should-run=false" >> "$GITHUB_OUTPUT"
+              echo "is-prerelease=true" >> "$GITHUB_OUTPUT"
+              echo "bytewax-version=" >> "$GITHUB_OUTPUT"
+              echo "cargo-version=" >> "$GITHUB_OUTPUT"
+              echo "version-image-tag=" >> "$GITHUB_OUTPUT"
+              echo "latest-image-tag=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            BYTEWAX_VERSION="${TAG_NAME#v}"
+            CARGO_VERSION=""
+            SHOULD_RUN="true"
+            if [ "$RELEASE_PRERELEASE" = "true" ] || [[ "$TAG_NAME" =~ $PRERELEASE_REGEX ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          echo "should-run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+          echo "is-prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "bytewax-version=${BYTEWAX_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "cargo-version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version-image-tag=${REPOSITORY}:${BYTEWAX_VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "latest-image-tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest-image-tag=${REPOSITORY}:latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report Info
+        if: ${{ steps.get-info.outputs.should-run == 'true' }}
+        run: |
+          [ -n "${{ steps.get-info.outputs.bytewax-version }}" ]
+          echo "::notice title=Bytewax Version::${{ steps.get-info.outputs.bytewax-version }}"
+          echo "::notice title=Pre-release (PyPI wheels only)::${{ steps.get-info.outputs.is-prerelease }}"
+          [ -n "${{ steps.get-info.outputs.version-image-tag }}" ]
+          echo "::notice title=Base Tag::${{ steps.get-info.outputs.version-image-tag }}"
+          echo "::notice title=Latest Tag::${{ steps.get-info.outputs.latest-image-tag || 'none (pre-release)' }}"
+
+  build-wheels:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should-run == 'true' }}
     uses: ./.github/workflows/build-wheels.yml
     secrets: inherit
     with:
       # Tests already ran on `main` when the tagged commit landed.
       # CD just needs the wheels.
       run-tests: false
+      cargo-version: ${{ needs.prepare.outputs.cargo-version }}
 
   release:
     name: Release
     runs-on: ubuntu-latest
-    if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [build-wheels]
+    if: ${{ needs.prepare.outputs.should-run == 'true' }}
+    needs: [prepare, build-wheels]
     outputs:
-      bytewax-version: ${{ steps.get-info.outputs.bytewax-version }}
-      version-image-tag: ${{ steps.get-info.outputs.version-image-tag }}
-      latest-image-tag: ${{ steps.get-info.outputs.latest-image-tag }}
+      bytewax-version: ${{ needs.prepare.outputs.bytewax-version }}
+      version-image-tag: ${{ needs.prepare.outputs.version-image-tag }}
+      latest-image-tag: ${{ needs.prepare.outputs.latest-image-tag }}
     steps:
-      - name: Get Version and Tags
-        id: get-info
-        run: |
-          BYTEWAX_VERSION=${GITHUB_REF:11}
-          echo "bytewax-version=${BYTEWAX_VERSION}" >> "$GITHUB_OUTPUT"
-          REPOSITORY=bytewax/bytewax
-          IMAGE_TAG="${REPOSITORY}:${GITHUB_REF:11}"
-          echo "version-image-tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "latest-image-tag=${REPOSITORY}:latest" >> "$GITHUB_OUTPUT"
-      - name: Report Info
-        run: |
-          [ -n "${{steps.get-info.outputs.bytewax-version}}" ]
-          echo "::notice title=Bytewax Version::${{ steps.get-info.outputs.bytewax-version }}"
-          [ -n "${{steps.get-info.outputs.version-image-tag}}" ]
-          echo "::notice title=Base Tag::${{ steps.get-info.outputs.version-image-tag }}"
-          [ -n "${{steps.get-info.outputs.latest-image-tag}}" ]
-          echo "::notice title=Latest Tag::${{ steps.get-info.outputs.latest-image-tag }}"
       - name: Download wheels from build job
         uses: actions/download-artifact@v7
         with:
@@ -50,9 +128,15 @@ jobs:
           merge-multiple: true
       - name: Check the Version and Quantity of Wheel files
         env:
-          NEEDED_VERSION: ${{steps.get-info.outputs.bytewax-version}}
+          NEEDED_VERSION: ${{ needs.prepare.outputs.bytewax-version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is-prerelease }}
           WHEELS: 42
         run: |
+          set -euo pipefail
+          if [ "$IS_PRERELEASE" = "true" ] && [[ ! "$NEEDED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(a|b|rc|dev)[0-9]+$ ]]; then
+            echo "::error::Refusing to publish pre-release with non-PEP-440 pre-release version '${NEEDED_VERSION}'."
+            exit 1
+          fi
           cat << EOF > ./check_versions.sh
           #!/bin/bash
           echo "Looking for version \$NEEDED_VERSION in \$WHEELS wheel files..."
@@ -60,7 +144,7 @@ jobs:
           for file in *.whl
           do
             echo "Processing file: \$file"
-            file_version=\$(echo \$file | sed 's/bytewax-//' | sed 's/-.*//')
+            file_version=\$(echo "\$file" | cut -d- -f2)
             echo "Version in file: \$file_version"
             if [ "\$NEEDED_VERSION" = "\$file_version" ]; then
               echo "OK"
@@ -82,19 +166,38 @@ jobs:
           EOF
           chmod +x ./check_versions.sh
           ./check_versions.sh
+      - name: Upload combined wheel bundle
+        # Preserved even if PyPI publish fails so the wheels can be inspected
+        # or retried via "Re-run failed jobs" without rebuilding. Uses a
+        # distinct prefix (`release-wheels-`) so retry downloads (`wheels-*-*`)
+        # only fetch the per-platform build artifacts.
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-wheels-${{ needs.prepare.outputs.bytewax-version }}
+          path: '*.whl'
+          if-no-files-found: error
+          overwrite: true
       - uses: astral-sh/setup-uv@v8.1.0
         with:
           version: "0.11.11"
       - name: Publish to PyPI
         env:
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
-        run: uv publish --check-url https://pypi.org/simple/ *.whl
+        run: |
+          set -euo pipefail
+          if [ -z "$UV_PUBLISH_TOKEN" ]; then
+            echo "::error::PYPI_TOKEN secret is not set. Wheels are preserved in artifact 'release-wheels-${{ needs.prepare.outputs.bytewax-version }}'; configure PYPI_TOKEN and click 'Re-run failed jobs' to publish without rebuilding."
+            exit 1
+          fi
+          uv publish --check-url https://pypi.org/simple/ *.whl
 
   check-pypi:
     name: Check PyPI
     runs-on: ubuntu-latest
-    if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [ release ]
+    # Pre-releases (RC) publish ONLY PyPI wheels; skip Docker Hub jobs so
+    # clients pulling `:latest` / `:latest-python*` never auto-update to an RC.
+    if: ${{ needs.prepare.outputs.should-run == 'true' && needs.prepare.outputs.is-prerelease != 'true' }}
+    needs: [ prepare, release ]
     timeout-minutes: 25
     steps:
     - name: Wait for the release to be installable from PyPI
@@ -117,8 +220,10 @@ jobs:
 
   publish-docker-hub:
     name: Publish to Docker Hub
-    if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [ release, check-pypi ]
+    # Pre-releases (RC) publish ONLY PyPI wheels; never touch Docker Hub tags
+    # (`:latest` or `:latest-python*`) on a pre-release.
+    if: ${{ needs.prepare.outputs.should-run == 'true' && needs.prepare.outputs.is-prerelease != 'true' }}
+    needs: [ prepare, release, check-pypi ]
     runs-on: ubuntu-latest
     strategy:
       matrix:

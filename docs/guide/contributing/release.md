@@ -172,3 +172,41 @@ our [live production docs](https://docs.bytewax.io) and ensure that
 the new release docs are being shown for the `stable` version.
 
 I think we're done! Update this if we're not!
+
+## Release Candidates (Tag-Driven PyPI Wheels)
+
+To publish a release candidate without creating a version-bump PR on `main`,
+push a strict PEP 440 RC tag (`vX.Y.ZrcN`, with `N >= 1`) on a green commit:
+
+```console
+$ git tag v0.22.0rc1 <commit>
+$ git push origin v0.22.0rc1
+```
+
+CD automatically sets the Cargo version to `X.Y.Z-rc.N` during wheel builds,
+builds all 42 `bytewax-X.Y.ZrcN-*.whl` wheels, uploads a combined
+`release-wheels-X.Y.ZrcN` workflow artifact, and publishes the wheels to PyPI.
+
+### Client Auto-Update Safety Checklist
+
+This process is designed so existing clients **never** auto-update to an RC:
+
+- **PyPI (`pip`, `uv`, `poetry`):** CD enforces a strict PEP 440 pre-release
+  version (`X.Y.ZrcN`, `N >= 1`) in both `prepare` and `release`. Default
+  installs (`pip install -U bytewax`, `uv pip install bytewax`) ignore
+  pre-releases; opt-in requires `bytewax==0.22.0rc1` or `--pre`.
+- **Docker Hub (`:latest`, `:latest-python3.x`):** `check-pypi` and
+  `publish-docker-hub` are skipped for all RC and pre-release runs — Docker
+  Hub images are not published and `:latest` never moves.
+- **GitHub Releases (`releases/latest`):** Pushing an RC tag does not create a
+  GitHub Release. If you later create a GitHub Release for notes, **check
+  "Set as a pre-release"** and **uncheck "Set as the latest release"** (CD
+  will skip a duplicate publish for RC tags).
+- **ReadTheDocs (`docs.bytewax.io/stable`):** RTD watches tags and treats
+  `vX.Y.ZrcN` as a pre-release. After pushing the tag, verify on ReadTheDocs
+  that `stable` still points to the last final release.
+- **Failure & retry:** If `Publish to PyPI` fails (for example `PYPI_TOKEN` is
+  missing/expired or PyPI errors partway through), the 42 wheels stay attached
+  to the workflow run (`release-wheels-X.Y.ZrcN`). Fix the issue and click
+  **"Re-run failed jobs"** (not "Re-run all jobs") — `uv publish --check-url`
+  resumes idempotently with the exact same built wheels.
