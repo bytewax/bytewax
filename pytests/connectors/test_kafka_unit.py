@@ -205,11 +205,16 @@ class _FakeProducer:
     that raises leaves the rest for later. Queued messages are only
     delivered while waiting (`poll` with a timeout, or `flush`); this
     is stricter than librdkafka, whose `poll(0)` also serves reports
-    that are already done. `purge` drops queued messages without
-    waiting, like confluent-kafka's, and their `_PURGE_QUEUE` reports
-    are served only by a later `flush` or `poll` with a timeout.
-    `produce_error` is raised synchronously from `produce`, like
-    librdkafka does for e.g. a message bigger than `message.max.bytes`.
+    that are already done. Messages to `stuck_topics` never get a
+    report until they are purged, like messages to unreachable brokers
+    with `message.timeout.ms=0`. `flush` returns how many messages are
+    still counted, like confluent-kafka's; without a timeout it would
+    wait forever for a stuck message, so it fails the test instead.
+    `purge` drops queued messages without waiting, like
+    confluent-kafka's, and their `_PURGE_QUEUE` reports are served only
+    by a later `flush` or `poll` with a timeout. `produce_error` is
+    raised synchronously from `produce`, like librdkafka does for e.g.
+    a message bigger than `message.max.bytes`.
 
     """
 
@@ -223,12 +228,13 @@ class _FakeProducer:
     too_large: bool = False
     produce_error: Optional[ConfluentKafkaError] = None
     delivery_error: Optional[ConfluentKafkaError] = None
+    stuck_topics: Tuple[str, ...] = ()
     _pending: List[Tuple[Any, Dict[str, Any]]] = field(default_factory=list)
     _purged: List[Tuple[Any, Dict[str, Any]]] = field(default_factory=list)
     _buffer_errors: int = 0
 
     def __len__(self):
-        return len(self._pending)
+        return len(self._pending) + len(self._purged)
 
     def produce(self, **kwargs):
         if self.produce_error is not None:
@@ -246,29 +252,36 @@ class _FakeProducer:
         self.produced.append(kwargs)
         self._pending.append((on_delivery, kwargs))
 
-    def _report(self, queue, err):
-        while queue:
-            on_delivery, kwargs = queue.pop(0)
-            if on_delivery is None:
-                on_delivery = self.config.get("on_delivery")
-            if on_delivery is not None:
-                on_delivery(err, _FakeMsg(-1, _topic=kwargs["topic"]))
+    def _report(self, queue, err, stuck_topics=()):
+        stuck = [m for m in queue if m[1]["topic"] in stuck_topics]
+        queue[:] = [m for m in queue if m[1]["topic"] not in stuck_topics]
+        try:
+            while queue:
+                on_delivery, kwargs = queue.pop(0)
+                if on_delivery is None:
+                    on_delivery = self.config.get("on_delivery")
+                if on_delivery is not None:
+                    on_delivery(err, _FakeMsg(-1, _topic=kwargs["topic"]))
+        finally:
+            queue.extend(stuck)
+
+    def _serve(self):
+        self._report(
+            self._purged, ConfluentKafkaError(ConfluentKafkaError._PURGE_QUEUE)
+        )
+        self._report(self._pending, self.delivery_error, self.stuck_topics)
 
     def poll(self, timeout):
         self.polls.append(timeout)
         if timeout > 0:
-            self._report(
-                self._purged, ConfluentKafkaError(ConfluentKafkaError._PURGE_QUEUE)
-            )
-            self._report(self._pending, self.delivery_error)
+            self._serve()
 
     def flush(self, timeout=None):
         self.flushes += 1
         self.flush_timeouts.append(timeout)
-        self._report(
-            self._purged, ConfluentKafkaError(ConfluentKafkaError._PURGE_QUEUE)
-        )
-        self._report(self._pending, self.delivery_error)
+        self._serve()
+        assert timeout is not None or not self, "flush without a timeout waits forever"
+        return len(self)
 
     def purge(self):
         self.purges += 1
@@ -303,7 +316,9 @@ def test_list_parts_one_part_per_topic_partition(fake_admin):
 
     assert src.list_parts() == ["0-a", "1-a", "0-b"]
     (client,) = fake_admin.instances
-    assert client.config == {"bootstrap.servers": "broker:9092", "client.id": "test"}
+    config = dict(client.config)
+    assert callable(config.pop("error_cb"))
+    assert config == {"bootstrap.servers": "broker:9092", "client.id": "test"}
     # Auth callbacks are kicked off before listing topics.
     assert client.polled == [0]
     assert client.listed == [("a", 30.0), ("b", 30.0)]
@@ -574,7 +589,9 @@ def test_sink_build_config(fake_producer):
     sink.build("step", 0, 1)
 
     (producer,) = fake_producer
-    assert producer.config == {"bootstrap.servers": "b1:9092,b2:9092", "acks": "all"}
+    config = dict(producer.config)
+    assert callable(config.pop("error_cb"))
+    assert config == {"bootstrap.servers": "b1:9092,b2:9092", "acks": "all"}
 
 
 def test_sink_write_batch_topic_selection(fake_producer):
@@ -629,7 +646,8 @@ def test_sink_write_batch_raises_on_delivery_failure(fake_producer):
         part.write_batch([KafkaSinkMessage(b"k", b"v")])
 
     assert str(exc_info.value) == (
-        f"failed to deliver a message to Kafka topic {TOPIC!r}: {err.str()}"
+        f"failed to deliver a message to Kafka topic {TOPIC!r}: "
+        f"{err.name()}: {err.str()}"
     )
     cause = exc_info.value.__cause__
     assert isinstance(cause, KafkaException)
@@ -652,6 +670,31 @@ def test_sink_write_batch_raises_on_delivery_failure_while_queue_full(
         )
 
     assert [m["value"] for m in producer.produced] == [b"v1"]
+
+
+def test_sink_write_batch_raises_on_delivery_failure_while_others_wait(
+    fake_producer,
+):
+    part = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    (producer,) = fake_producer
+    producer.delivery_error = ConfluentKafkaError(ConfluentKafkaError._MSG_TIMED_OUT)
+    # The other topic's brokers are unreachable, and with
+    # `message.timeout.ms=0` librdkafka never gives up on its message.
+    producer.stuck_topics = ("other",)
+
+    # The first message's failed delivery must fail the batch without
+    # waiting for the other one.
+    with raises(RuntimeError, match="failed to deliver"):
+        part.write_batch(
+            [
+                KafkaSinkMessage(b"k1", b"v1"),
+                KafkaSinkMessage(b"k2", b"v2", topic="other"),
+            ]
+        )
+
+    # `close` then purges the stuck message and serves its report.
+    part.close()
+    assert len(producer) == 0
 
 
 def test_sink_write_batch_raises_on_message_larger_than_queue(fake_producer):
@@ -701,6 +744,84 @@ def test_sink_close_does_not_raise_on_delivery_failure(fake_producer):
     # `close` also runs while unwinding from a failed `write_batch`;
     # raising there aborts the whole process.
     part.close()
+
+
+def test_sink_write_batch_stops_after_poll_zero_delivery_failure(fake_producer):
+    part = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    (producer,) = fake_producer
+    err = ConfluentKafkaError(ConfluentKafkaError.INVALID_RECORD)
+    producer.delivery_error = err
+    orig_poll = producer.poll
+
+    def poll_serving_zero(timeout):
+        orig_poll(timeout)
+        if timeout == 0:
+            producer._serve()
+
+    producer.poll = poll_serving_zero
+
+    with raises(RuntimeError) as exc_info:
+        part.write_batch(
+            [KafkaSinkMessage(b"k1", b"v1"), KafkaSinkMessage(b"k2", b"v2")]
+        )
+
+    assert [m["value"] for m in producer.produced] == [b"v1"]
+    assert f"{err.name()}: {err.str()}" in str(exc_info.value)
+
+
+def test_sink_write_batch_reports_failed_message_count(fake_producer):
+    part = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    (producer,) = fake_producer
+    err = ConfluentKafkaError(ConfluentKafkaError._MSG_TIMED_OUT)
+    producer.delivery_error = err
+
+    with raises(RuntimeError) as exc_info:
+        part.write_batch(
+            [KafkaSinkMessage(b"k1", b"v1"), KafkaSinkMessage(b"k2", b"v2")]
+        )
+
+    assert str(exc_info.value) == (
+        f"failed to deliver a message to Kafka topic {TOPIC!r}: "
+        f"{err.name()}: {err.str()} (2 messages failed)"
+    )
+
+
+def test_sink_close_logs_purged_and_delivery_errors(fake_producer, caplog):
+    part = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    (producer,) = fake_producer
+    err = ConfluentKafkaError(ConfluentKafkaError._MSG_TIMED_OUT)
+    producer.delivery_error = err
+    producer.stuck_topics = ("other",)
+
+    with raises(RuntimeError):
+        part.write_batch(
+            [
+                KafkaSinkMessage(b"k1", b"v1"),
+                KafkaSinkMessage(b"k2", b"v2", topic="other"),
+            ]
+        )
+
+    with caplog.at_level("WARNING", logger="bytewax.connectors.kafka"):
+        part.close()
+
+    assert any(
+        "purged 1 queued Kafka messages on close (0 still pending)" in m
+        for m in caplog.messages
+    )
+
+    caplog.clear()
+    part2 = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    producer2 = fake_producer[-1]
+    producer2.delivery_error = err
+    producer2.produce(topic=TOPIC, value=b"v", on_delivery=part2._on_delivery)
+    with caplog.at_level("ERROR", logger="bytewax.connectors.kafka"):
+        part2.close()
+
+    assert any(
+        f"Kafka delivery failed during close for topic {TOPIC!r}: "
+        f"{err.name()}: {err.str()}" in m
+        for m in caplog.messages
+    )
 
 
 def test_sink_close_purges_after_failed_write(fake_producer):
@@ -756,6 +877,41 @@ def test_sink_close_after_user_on_delivery_raises(fake_producer, caplog, exc):
     assert f"error closing Kafka producer: {exc!r}" in caplog.messages
 
 
+def test_sink_close_serves_every_report_when_user_on_delivery_raises(
+    fake_producer, caplog
+):
+    reports = []
+
+    def on_delivery(err, msg):
+        reports.append(err)
+        msg = "boom"
+        raise ValueError(msg)
+
+    sink = KafkaSink(["b:9092"], TOPIC, add_config={"on_delivery": on_delivery})
+    part = sink.build("step", 0, 1)
+    (producer,) = fake_producer
+    with raises(ValueError, match="boom"):
+        part.write_batch(
+            [
+                KafkaSinkMessage(b"k1", b"v1"),
+                KafkaSinkMessage(b"k2", b"v2"),
+                KafkaSinkMessage(b"k3", b"v3"),
+            ]
+        )
+
+    part.close()
+
+    # Each queued message holds a reference to the sink, and through it
+    # to the producer, until its report is served; one raising callback
+    # must not leave the other reports unserved.
+    assert len(reports) == 3
+    assert len(producer) == 0
+    # It logs the first error it swallowed.
+    assert (
+        caplog.messages.count("error closing Kafka producer: ValueError('boom')") == 1
+    )
+
+
 def test_sink_close_purges_after_missing_topic_mid_batch(fake_producer):
     reports = []
     sink = KafkaSink(
@@ -803,6 +959,76 @@ def test_sink_build_rejects_non_callable_on_delivery(fake_producer, on_delivery)
 
     with raises(TypeError, match="on_delivery"):
         sink.build("step", 0, 1)
+
+
+@mark.parametrize("error_cb", ["not callable", None])
+def test_kafka_rejects_non_callable_error_cb(fake_admin, fake_producer, error_cb):
+    with raises(TypeError, match="error_cb"):
+        KafkaSource(["b:9092"], [TOPIC], add_config={"error_cb": error_cb}).list_parts()
+    with raises(TypeError, match="error_cb"):
+        KafkaSink(["b:9092"], TOPIC, add_config={"error_cb": error_cb}).build(
+            "step", 0, 1
+        )
+
+
+def test_source_list_parts_appends_error_cb_and_chains_user_cb(fake_admin):
+    user_errs = []
+    ssl_err = ConfluentKafkaError(ConfluentKafkaError._SSL)
+    all_down = ConfluentKafkaError(ConfluentKafkaError._ALL_BROKERS_DOWN)
+    transport_err = ConfluentKafkaError(ConfluentKafkaError._TRANSPORT)
+
+    orig_list = fake_admin.list_topics
+
+    def failing_list(self, topic, timeout):
+        self.config["error_cb"](ssl_err)
+        self.config["error_cb"](all_down)
+        raise KafkaException(transport_err)
+
+    fake_admin.list_topics = failing_list
+    try:
+        src = KafkaSource(
+            ["b:9092"], [TOPIC], add_config={"error_cb": user_errs.append}
+        )
+        with raises(RuntimeError) as exc_info:
+            src.list_parts()
+    finally:
+        fake_admin.list_topics = orig_list
+
+    assert f"(last broker error: {ssl_err.str()})" in str(exc_info.value)
+    assert user_errs == [ssl_err, all_down]
+
+
+def test_sink_appends_error_cb_and_clears_on_success(fake_producer):
+    user_errs = []
+    ssl_err = ConfluentKafkaError(ConfluentKafkaError._SSL)
+    all_down = ConfluentKafkaError(ConfluentKafkaError._ALL_BROKERS_DOWN)
+    timeout_err = ConfluentKafkaError(ConfluentKafkaError._MSG_TIMED_OUT)
+    invalid_err = ConfluentKafkaError(ConfluentKafkaError.INVALID_RECORD)
+
+    part = KafkaSink(
+        ["b:9092"], TOPIC, add_config={"error_cb": user_errs.append}
+    ).build("step", 0, 1)
+    (producer,) = fake_producer
+
+    # A broker error followed by _ALL_BROKERS_DOWN reports the real cause.
+    producer.config["error_cb"](ssl_err)
+    producer.config["error_cb"](all_down)
+    producer.delivery_error = timeout_err
+    with raises(RuntimeError) as exc_info:
+        part.write_batch([KafkaSinkMessage(b"k", b"v")])
+    assert f"(last broker error: {ssl_err.str()})" in str(exc_info.value)
+    assert user_errs == [ssl_err, all_down]
+
+    # A later successful delivery clears stale broker errors so an unrelated
+    # poison-record failure does not report an old transport error.
+    part2 = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    producer2 = fake_producer[-1]
+    producer2.config["error_cb"](ssl_err)
+    part2.write_batch([KafkaSinkMessage(b"k1", b"v1")])
+    producer2.delivery_error = invalid_err
+    with raises(RuntimeError) as exc_info2:
+        part2.write_batch([KafkaSinkMessage(b"k2", b"v2")])
+    assert "last broker error" not in str(exc_info2.value)
 
 
 def test_sink_write_batch_raises_without_topic(fake_producer):

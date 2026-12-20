@@ -43,7 +43,18 @@ kop.output("kafka-out", processed, brokers=brokers, topic="out-topic")
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Generic, Iterable, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 from confluent_kafka import (
     OFFSET_BEGINNING,
@@ -85,8 +96,7 @@ V2 = TypeVar("V2")
 # is also global.
 BYTEWAX_CONSUMER_LAG_GAUGE = Gauge(
     "bytewax_kafka_consumer_lag",
-    "Difference between last offset on the broker "
-    "and the currently consumed offset.",
+    "Difference between last offset on the broker and the currently consumed offset.",
     ["step_id", "topic", "partition"],
 )
 
@@ -171,8 +181,30 @@ _LIST_TOPICS_TIMEOUT_S = 30.0
 """How long to wait for topic metadata when listing partitions."""
 
 
+def _wrap_error_cb(config: Dict[str, Any]) -> List[ConfluentKafkaError]:
+    last_err: List[ConfluentKafkaError] = []
+    user_error_cb: Optional[Callable[[ConfluentKafkaError], None]] = None
+    if "error_cb" in config:
+        user_error_cb = config["error_cb"]
+        if not callable(user_error_cb):
+            msg = f"`error_cb` in `add_config` must be callable; got {user_error_cb!r}"
+            raise TypeError(msg)
+
+    def _on_error(err: ConfluentKafkaError) -> None:
+        if err.code() != ConfluentKafkaError._ALL_BROKERS_DOWN:
+            last_err[:] = [err]
+        if user_error_cb is not None:
+            user_error_cb(err)
+
+    config["error_cb"] = _on_error
+    return last_err
+
+
 def _list_parts(
-    client: AdminClient, brokers: str, topics: Iterable[str]
+    client: AdminClient,
+    brokers: str,
+    topics: Iterable[str],
+    last_broker_err: Optional[List[ConfluentKafkaError]] = None,
 ) -> Iterable[str]:
     for topic in topics:
         # List topics one-by-one so if auto-create is turned on,
@@ -184,10 +216,15 @@ def _list_parts(
             # before the timeout.
             err = ex.args[0] if ex.args else None
             reason = err.str() if isinstance(err, ConfluentKafkaError) else str(ex)
+            detail = (
+                f" (last broker error: {last_broker_err[0].str()})"
+                if last_broker_err
+                else ""
+            )
             msg = (
                 f"could not fetch metadata for Kafka topic {topic!r} "
                 f"from brokers {brokers!r} within "
-                f"{_LIST_TOPICS_TIMEOUT_S:g} seconds: {reason}"
+                f"{_LIST_TOPICS_TIMEOUT_S:g} seconds: {reason}{detail}"
             )
             raise RuntimeError(msg) from ex
         assert cluster_metadata.topics is not None
@@ -304,7 +341,7 @@ class _KafkaSourcePartition(
                 elif self._raise_on_errors:
                     # Discard all the messages in this batch too
                     err_msg = (
-                        f"error consuming from Kafka topic {self._topic!r}: " f"{error}"
+                        f"error consuming from Kafka topic {self._topic!r}: {error}"
                     )
                     raise RuntimeError(err_msg)
 
@@ -414,16 +451,19 @@ class KafkaSource(
 
     def list_parts(self) -> List[str]:
         """Each Kafka partition is an input partition."""
-        config = {
+        config: Dict[str, Any] = {
             "bootstrap.servers": ",".join(self._brokers),
         }
         config.update(self._add_config)
+        last_err = _wrap_error_cb(config)
         client = AdminClient(config)
         # Workaround for https://github.com/confluentinc/librdkafka/issues/3753#issuecomment-1058272987
         # to start any configured auth callbacks.
         client.poll(0)
 
-        return list(_list_parts(client, config["bootstrap.servers"], self._topics))
+        return list(
+            _list_parts(client, config["bootstrap.servers"], self._topics, last_err)
+        )
 
     def build_part(
         self, step_id: str, for_part: str, resume_state: Optional[int]
@@ -506,8 +546,8 @@ class KafkaSinkMessage(Generic[K_co, V_co]):
         )
 
 
-_QUEUE_FULL_POLL_S = 1.0
-"""`poll` timeout when waiting for room in a full queue."""
+_WAIT_S = 1.0
+"""`poll`/`flush` timeout while waiting; a failed delivery is checked after each."""
 
 _CLOSE_FLUSH_S = 5.0
 """`flush` timeout in `close` after a failure (a slow `on_delivery` can exceed it)."""
@@ -516,14 +556,26 @@ _CLOSE_FLUSH_S = 5.0
 class _KafkaSinkPartition(
     StatelessSinkPartition[KafkaSinkMessage[Optional[bytes], Optional[bytes]]]
 ):
-    def __init__(self, producer, topic, user_on_delivery=None):
+    def __init__(
+        self,
+        producer: Producer,
+        topic: Optional[str],
+        user_on_delivery: Optional[
+            Callable[[Optional[ConfluentKafkaError], Any], None]
+        ] = None,
+        last_broker_err: Optional[List[ConfluentKafkaError]] = None,
+    ) -> None:
         self._producer = producer
         self._topic = topic
         # An `on_delivery` from `add_config`; ours replaces it per
         # message, so call it from ours.
         self._user_on_delivery = user_on_delivery
+        self._last_broker_err = last_broker_err
         self._delivery_err: Optional[Tuple[str, ConfluentKafkaError]] = None
+        self._delivery_err_count = 0
         self._failed = False
+        self._closing = False
+        self._close_err: Optional[BaseException] = None
 
     def _on_delivery(self, err: Optional[ConfluentKafkaError], msg) -> None:
         # Called from `poll` and `flush` once librdkafka is done with a
@@ -531,15 +583,40 @@ class _KafkaSinkPartition(
         # retries ran out, a broker rejected it, or it was purged).
         # Keep the first failure.
         if self._user_on_delivery is not None:
-            self._user_on_delivery(err, msg)
-        if err is not None and self._delivery_err is None:
-            self._delivery_err = (msg.topic(), err)
+            try:
+                self._user_on_delivery(err, msg)
+            except BaseException as ex:
+                if not self._closing:
+                    raise
+                # In `close`, keep serving the other reports: each
+                # queued message holds a reference to this partition,
+                # and through it to the producer, until its report is
+                # served. `close` logs the first error.
+                if self._close_err is None:
+                    self._close_err = ex
+        if err is not None:
+            self._delivery_err_count += 1
+            if self._delivery_err is None:
+                self._delivery_err = (msg.topic(), err)
+        elif self._last_broker_err:
+            self._last_broker_err.clear()
 
     def _raise_on_delivery_err(self) -> None:
         if self._delivery_err is not None:
             topic, err = self._delivery_err
+            count = self._delivery_err_count
             self._delivery_err = None
-            msg = f"failed to deliver a message to Kafka topic {topic!r}: {err.str()}"
+            self._delivery_err_count = 0
+            suffix = f" ({count} messages failed)" if count > 1 else ""
+            detail = (
+                f" (last broker error: {self._last_broker_err[0].str()})"
+                if self._last_broker_err
+                else ""
+            )
+            msg = (
+                f"failed to deliver a message to Kafka topic {topic!r}: "
+                f"{err.name()}: {err.str()}{suffix}{detail}"
+            )
             raise RuntimeError(msg) from KafkaException(err)
 
     def _produce(
@@ -570,7 +647,7 @@ class _KafkaSinkPartition(
                 # librdkafka's local queue is full. Wait for it to
                 # drain instead of failing the batch; stop if a
                 # queued message has failed meanwhile.
-                self._producer.poll(_QUEUE_FULL_POLL_S)
+                self._producer.poll(_WAIT_S)
                 self._raise_on_delivery_err()
             except KafkaException as ex:
                 # Raised before queueing, e.g. a message bigger than
@@ -594,12 +671,16 @@ class _KafkaSinkPartition(
 
                 self._produce(msg, topic)
                 self._producer.poll(0)
+                self._raise_on_delivery_err()
             # Every item must be delivered before returning so the
             # epoch isn't committed with lost output; a failure fails
             # the dataflow and, with recovery, resuming re-sends it.
             # With `acks=0` brokers don't confirm writes, so a lost
-            # message is reported as delivered.
-            self._producer.flush()
+            # message is reported as delivered. Wait in steps, so a
+            # failure already reported doesn't wait for the other
+            # messages.
+            while self._producer.flush(_WAIT_S) > 0:
+                self._raise_on_delivery_err()
             self._raise_on_delivery_err()
         except BaseException:
             # Whatever failed (including an `on_delivery` from
@@ -615,6 +696,7 @@ class _KafkaSinkPartition(
         # `write_batch`, where a second exception aborts the process.
         # A `write_batch` that returned has already flushed and raised
         # on failures.
+        self._closing = True
         try:
             if self._failed:
                 # The dataflow is failing and, with recovery, resuming
@@ -622,12 +704,34 @@ class _KafkaSinkPartition(
                 # `message.timeout.ms` for it. `purge` doesn't wait
                 # either; `flush` with a timeout serves the purged
                 # messages' delivery reports.
+                queued = len(self._producer)
                 self._producer.purge()
-                self._producer.flush(_CLOSE_FLUSH_S)
+                remaining = self._producer.flush(_CLOSE_FLUSH_S)
+                if queued or remaining:
+                    _logger.warning(
+                        "purged %d queued Kafka messages on close (%d still pending)",
+                        queued,
+                        remaining,
+                    )
             else:
                 self._producer.flush()
-        except BaseException as e:
-            _logger.exception("error closing Kafka producer: %r", e)
+                if self._delivery_err is not None:
+                    topic, err = self._delivery_err
+                    _logger.error(
+                        "Kafka delivery failed during close for topic %r: %s: %s",
+                        topic,
+                        err.name(),
+                        err.str(),
+                    )
+        except BaseException as ex:
+            if self._close_err is None:
+                self._close_err = ex
+        if self._close_err is not None:
+            _logger.error(
+                "error closing Kafka producer: %r",
+                self._close_err,
+                exc_info=self._close_err,
+            )
 
 
 class KafkaSink(DynamicSink[KafkaSinkMessage[Optional[bytes], Optional[bytes]]]):
@@ -684,7 +788,7 @@ class KafkaSink(DynamicSink[KafkaSinkMessage[Optional[bytes], Optional[bytes]]])
         self, _step_id: str, worker_index: int, worker_count: int
     ) -> _KafkaSinkPartition:
         """See ABC docstring."""
-        config = {
+        config: Dict[str, Any] = {
             "bootstrap.servers": ",".join(self._brokers),
         }
         config.update(self._add_config)
@@ -697,6 +801,9 @@ class KafkaSink(DynamicSink[KafkaSinkMessage[Optional[bytes], Optional[bytes]]])
                     f"got {user_on_delivery!r}"
                 )
                 raise TypeError(msg)
+        last_err = _wrap_error_cb(config)
         producer = Producer(config)
 
-        return _KafkaSinkPartition(producer, self._topic, user_on_delivery)
+        return _KafkaSinkPartition(
+            producer, self._topic, user_on_delivery, last_broker_err=last_err
+        )
