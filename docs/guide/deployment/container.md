@@ -43,7 +43,7 @@ Create a `Dockerfile` with the following content:
 :substitutions:
 
 # Start from a debian slim with python support
-FROM python:3.11-slim-bullseye
+FROM python:3.11-slim-bookworm
 # Set up a workdir where we can put our dataflow
 WORKDIR /bytewax
 # Install bytewax and the dependencies you need here
@@ -168,7 +168,8 @@ We showed how to build a custom image to run a Bytewax dataflow, but
 Bytewax also offers some premade images, that are optimized for build
 size and have customizations options so that you don't always have to
 create your own image from scratch. Releases are available in Docker
-Hub with these python versions: 3.8, 3.9, 3.10 and 3.11.
+Hub with these python versions: 3.8, 3.9, 3.10, 3.11, 3.12, 3.13 and
+3.14.
 
 We implement the following naming convention:
 
@@ -186,6 +187,9 @@ bytewax/bytewax:|version|-python3.8
 bytewax/bytewax:|version|-python3.9
 bytewax/bytewax:|version|-python3.10
 bytewax/bytewax:|version|-python3.11
+bytewax/bytewax:|version|-python3.12
+bytewax/bytewax:|version|-python3.13
+bytewax/bytewax:|version|-python3.14
 ```
 
 And for the latest version of Bytewax:
@@ -195,6 +199,9 @@ bytewax/bytewax:latest-python3.8
 bytewax/bytewax:latest-python3.9
 bytewax/bytewax:latest-python3.10
 bytewax/bytewax:latest-python3.11
+bytewax/bytewax:latest-python3.12
+bytewax/bytewax:latest-python3.13
+bytewax/bytewax:latest-python3.14
 ```
 
 The standard `latest` tag is equivalent to `latest-python3.9`.
@@ -413,6 +420,6 @@ BYTEWAX_PYTHON_FILE_PATH=examples.pagerank:flow
 
 ## Bytewax Container Images and Security
 
-Our Images are based on `python:$PYTHON_VERSION-slim-bullseye` images
+Our Images are based on `python:$PYTHON_VERSION-slim-bookworm` images
 which have a small attack surface (less than 50MB) and a very good
 scan report with zero CVE at the time of this writing.
