@@ -1,5 +1,6 @@
 [project]
 name = "bytewax"
+readme = "README.md"
 dynamic = ["version"]
 requires-python = ">=3.8"
 classifiers = [
@@ -25,10 +26,6 @@ dependencies = [
     "prometheus-client>=0.18"
 ]
 
-extras = [
-    "kafka",
-]
-
 [project.optional-dependencies]
 kafka = [
     "requests>=2.0",
@@ -41,10 +38,6 @@ kafka = [
 Issues = "https://github.com/bytewax/bytewax/issues"
 Documentation = "https://docs.bytewax.io/"
 Changelog = "https://github.com/bytewax/bytewax/blob/main/CHANGELOG.md"
-
-[metadata]
-long_description = "file: README.md"
-long_description_content_type = "text/markdown"
 
 [build-system]
 requires = ["maturin>=1.0,<2.0"]
