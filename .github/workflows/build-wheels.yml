@@ -15,14 +15,29 @@ jobs:
         python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
         target: ['x86_64', 'aarch64', 'armv7']
         include:
+          # Pin the image for each target, so a tag build does not pick
+          # up whatever the default tag points to on that day. The
+          # rust-cross images publish no dated tags, so they are pinned
+          # by digest.
+          - target: x86_64
+            runner: ubuntu-24.04
+            container: quay.io/pypa/manylinux2014_x86_64:2026.10.16-1
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux2014_aarch64:2026.10.16-1
+          - target: armv7
+            runner: ubuntu-24.04
+            container: ghcr.io/rust-cross/manylinux2014-cross@sha256:9bd3f47d894bf11bd00a114a79de07916d325802dca7a176e0a1f974ad5e7563
           # pypa/manylinux dropped CPython 3.8 from its images in
-          # pypa/manylinux#1884. This is the last manylinux2014 x86_64
-          # image that still has it. aarch64 and armv7 use the
-          # rust-cross manylinux2014-cross images, which still do.
+          # pypa/manylinux#1884. Keep the last manylinux2014 images
+          # that still include it.
           - python-version: '3.8'
             target: x86_64
             container: quay.io/pypa/manylinux2014_x86_64:2026.05.07-1
-    runs-on: ubuntu-24.04
+          - python-version: '3.8'
+            target: aarch64
+            container: quay.io/pypa/manylinux2014_aarch64:2026.05.07-1
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/cache@v5
@@ -39,19 +54,67 @@ jobs:
           # target.
           key: ${{ runner.os }}-cargo-manylinux2014-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Setup Python
+        if: ${{ matrix.target != 'armv7' }}
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - uses: astral-sh/setup-uv@v8.1.0
+        if: ${{ matrix.target != 'armv7' }}
         with:
           version: "0.11.11"
       - uses: extractions/setup-just@v4
+        if: ${{ matrix.target != 'armv7' }}
       - name: Prep build venv
+        if: ${{ matrix.target != 'armv7' }}
         shell: bash
         run: |
           uv venv -p ${{ matrix.python-version }} venv/
           . venv/bin/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Compute manylinux image cache key
+        id: img-key
+        shell: bash
+        env:
+          CONTAINER: ${{ matrix.container }}
+        run: |
+          HASH=$(printf '%s' "$CONTAINER" | sha256sum | cut -c1-16)
+          echo "key=manylinux-img-${{ matrix.target }}-${HASH}" >> "$GITHUB_OUTPUT"
+          echo "local_tag=bytewax-manylinux:${HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore manylinux Docker image cache
+        id: cache-img
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/manylinux-image.tar
+          key: ${{ steps.img-key.outputs.key }}
+      - name: Load or pull manylinux Docker image
+        shell: bash
+        env:
+          CONTAINER: ${{ matrix.container }}
+          LOCAL_TAG: ${{ steps.img-key.outputs.local_tag }}
+          TAR: ${{ runner.temp }}/manylinux-image.tar
+        run: |
+          if [[ "${{ steps.cache-img.outputs.cache-hit }}" == "true" ]]; then
+            docker load -i "$TAR"
+            rm -f "$TAR"
+          else
+            docker pull "$CONTAINER"
+            docker tag "$CONTAINER" "$LOCAL_TAG"
+            docker save "$LOCAL_TAG" -o "$TAR"
+          fi
+      - name: Save manylinux Docker image cache
+        if: ${{ steps.cache-img.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/manylinux-image.tar
+          key: ${{ steps.img-key.outputs.key }}
+      - name: Cleanup image tar
+        if: ${{ steps.cache-img.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: rm -f "${{ runner.temp }}/manylinux-image.tar"
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
@@ -63,25 +126,26 @@ jobs:
           # ubuntu-24.04 host and tagged manylinux_2_34, which does not
           # install on older distros.
           manylinux: '2014'
-          # Empty means the maturin-action default image for the
-          # target and manylinux version.
-          container: ${{ matrix.container }}
+          container: ${{ steps.img-key.outputs.local_tag }}
+          docker-options: -e SOURCE_DATE_EPOCH
+          # The same maturin as requirements/build-py<version>.txt.
+          maturin-version: ${{ contains(fromJSON('["3.13", "3.14"]'), matrix.python-version) && '1.13.3' || '1.5.1' }}
           args: --release --out dist/ -i ${{ matrix.python-version }}
       - name: Cache Apache Kafka
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
         uses: actions/cache@v5
         with:
           path: .kafka
           # Versions are pinned in the script; bumping them busts the cache.
           key: kafka-${{ hashFiles('scripts/ci-kafka.sh') }}-${{ runner.os }}-${{ matrix.target }}
       - name: Start Kafka
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
+        timeout-minutes: 10
         shell: bash
         run: ./scripts/ci-kafka.sh start
       - name: Run Python tests
-        # Only run tests for the host architecture, as aarch64 and
-        # armv7 are cross-compiled on Ubuntu runners.
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        # armv7 is cross-compiled on x86_64; x86_64 and aarch64 run natively.
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
         timeout-minutes: 20
         shell: bash
         env:
@@ -92,13 +156,13 @@ jobs:
           uv pip install -v --no-deps $WHEEL_FILE
           just test-py
       - name: Dump Kafka logs on failure
-        if: ${{ failure() && inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ failure() && inputs.run-tests && matrix.target != 'armv7' }}
         shell: bash
         run: |
           echo '=== broker.log (tail 300) ==='
           tail -300 .kafka-logs/broker.log || true
       - name: Stop Kafka
-        if: ${{ always() && inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ always() && inputs.run-tests && matrix.target != 'armv7' }}
         shell: bash
         run: ./scripts/ci-kafka.sh stop
       - name: Upload wheels
@@ -120,6 +184,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
@@ -134,6 +207,9 @@ jobs:
           uv venv -p ${{ matrix.python-version }} venv/
           . venv/bin/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
@@ -141,6 +217,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: 10.9
         with:
           target: ${{ matrix.target }}
+          maturin-version: ${{ contains(fromJSON('["3.13", "3.14"]'), matrix.python-version) && '1.13.3' || '1.5.1' }}
           args: --release --out dist/ -i ${{ matrix.python-version }}
       - name: Cache Apache Kafka
         if: ${{ inputs.run-tests }}
@@ -150,6 +227,7 @@ jobs:
           key: kafka-${{ hashFiles('scripts/ci-kafka.sh') }}-${{ runner.os }}-${{ matrix.target }}
       - name: Start Kafka
         if: ${{ inputs.run-tests }}
+        timeout-minutes: 10
         shell: bash
         run: ./scripts/ci-kafka.sh start
       - name: Run Python tests
@@ -185,10 +263,6 @@ jobs:
         python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     runs-on: windows-latest
     steps:
-      - uses: ilammy/msvc-dev-cmd@v1
-      - shell: cmd
-        run: |
-          set PATH=%PATH%;%wix%bin;"%WindowsSdkVerBinPath%"\x86
       - uses: actions/checkout@v5
       - uses: actions/cache@v5
         with:
@@ -212,12 +286,16 @@ jobs:
           uv venv -p ${{ matrix.python-version }} venv/
           venv/Scripts/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
           RUSTFLAGS: -C force-frame-pointers=yes
         with:
           target: ${{ matrix.target }}
+          maturin-version: ${{ contains(fromJSON('["3.13", "3.14"]'), matrix.python-version) && '1.13.3' || '1.5.1' }}
           args: --release --out dist/ -i ${{ matrix.python-version }}
       - name: Cache Apache Kafka
         if: ${{ inputs.run-tests }}
@@ -275,8 +353,10 @@ jobs:
         shell: python
         run: |
           from collections import defaultdict
+          from email.parser import Parser
           from pathlib import Path
           import sys
+          import zipfile
 
           python_tags = ["cp38", "cp39", "cp310", "cp311", "cp312", "cp313", "cp314"]
           platform_tags = [
@@ -289,41 +369,49 @@ jobs:
           ]
           expected = {(py_tag, platform_tag) for py_tag in python_tags for platform_tag in platform_tags}
 
-          def platform_key(platform_tag):
-              if platform_tag.startswith("macosx"):
-                  if "x86_64" in platform_tag:
-                      return "macos_x86_64"
-                  if "arm64" in platform_tag:
-                      return "macos_aarch64"
-              if platform_tag == "win_amd64":
-                  return "windows_x86_64"
-              if "manylinux" in platform_tag:
-                  if "x86_64" in platform_tag:
-                      return "linux_x86_64"
-                  if "aarch64" in platform_tag:
-                      return "linux_aarch64"
-                  if "armv7l" in platform_tag:
-                      return "linux_armv7"
-              return None
+          expected_platform_tags = {
+              "manylinux_2_17_x86_64.manylinux2014_x86_64": "linux_x86_64",
+              "manylinux2014_x86_64.manylinux_2_17_x86_64": "linux_x86_64",
+              "manylinux_2_17_aarch64.manylinux2014_aarch64": "linux_aarch64",
+              "manylinux2014_aarch64.manylinux_2_17_aarch64": "linux_aarch64",
+              "manylinux_2_17_armv7l.manylinux2014_armv7l": "linux_armv7",
+              "manylinux2014_armv7l.manylinux_2_17_armv7l": "linux_armv7",
+              "macosx_10_12_x86_64": "macos_x86_64",
+              "macosx_11_0_arm64": "macos_aarch64",
+              "win_amd64": "windows_x86_64",
+          }
 
           wheels = sorted(Path("wheels").rglob("*.whl"))
           wheel_names = [wheel.name for wheel in wheels]
           duplicates = sorted(name for name in set(wheel_names) if wheel_names.count(name) > 1)
           found = defaultdict(list)
           unrecognized = []
+          bad_metadata = []
 
           for wheel in wheels:
               try:
-                  _distribution, _version, py_tag, _abi_tag, platform_tag = wheel.name[:-4].rsplit("-", 4)
+                  _distribution, _version, py_tag, abi_tag, platform_tag = wheel.name[:-4].rsplit("-", 4)
               except ValueError:
                   print(f"Malformed wheel filename: {wheel}", file=sys.stderr)
                   sys.exit(1)
 
-              key = platform_key(platform_tag)
-              if key is not None:
+              key = expected_platform_tags.get(platform_tag)
+              valid_abi = abi_tag == py_tag or (
+                  key == "windows_x86_64" and abi_tag == "none"
+              )
+              if key is not None and valid_abi:
                   found[(py_tag, key)].append(wheel.name)
               else:
                   unrecognized.append(wheel.name)
+
+              with zipfile.ZipFile(wheel) as zf:
+                  meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                  if len(meta_names) != 1:
+                      bad_metadata.append((wheel.name, "missing METADATA"))
+                  else:
+                      meta = Parser().parsestr(zf.read(meta_names[0]).decode("utf-8"))
+                      if meta.get("Description-Content-Type") is None or not meta.get_payload().strip():
+                          bad_metadata.append((wheel.name, "missing README description"))
 
           missing = sorted(expected - set(found))
           unexpected = sorted(set(found) - expected)
@@ -334,7 +422,7 @@ jobs:
           }
           wrong_count = len(wheels) != len(expected)
 
-          if duplicates or duplicate_tags or unrecognized or missing or unexpected or wrong_count:
+          if duplicates or duplicate_tags or unrecognized or missing or unexpected or wrong_count or bad_metadata:
               print(f"Expected {len(expected)} wheels, found {len(wheels)}", file=sys.stderr)
               if duplicates:
                   print(f"Duplicate wheel names: {duplicates}", file=sys.stderr)
@@ -346,6 +434,8 @@ jobs:
                   print(f"Missing wheel tags: {missing}", file=sys.stderr)
               if unexpected:
                   print(f"Unexpected wheel tags: {unexpected}", file=sys.stderr)
+              if bad_metadata:
+                  print(f"Invalid wheel metadata: {bad_metadata}", file=sys.stderr)
               sys.exit(1)
 
           print(f"Verified {len(wheels)} wheels across {len(python_tags)} Python versions and {len(platform_tags)} platforms.")
