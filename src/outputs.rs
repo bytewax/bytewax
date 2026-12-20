@@ -336,8 +336,10 @@ where
                                                     .reraise("error init StatefulSink"))
                                             });
 
-                                        let batch: Vec<_> =
-                                            items.into_iter().map(|(_k, v)| v.into()).collect();
+                                        let batch: Vec<_> = items
+                                            .into_iter()
+                                            .map(|(_k, v)| v.into_py_object(py))
+                                            .collect();
                                         item_inp_count.add(batch.len() as u64, &labels);
                                         with_timer!(
                                             write_batch_histogram,
@@ -398,7 +400,7 @@ where
                                                         py,
                                                         &step_id,
                                                         &part_key,
-                                                        Some(state.into()),
+                                                        Some(state.into_py_object(py)),
                                                     )
                                                     .reraise("error resuming StatefulSink")
                                                 }));
@@ -561,19 +563,20 @@ where
 
                         let mut output_session = output.session(&cap);
 
-                        let batch: Vec<PyObject> = tmp_incoming
-                            .split_off(0)
-                            .into_iter()
-                            .map(|item| item.into())
-                            .collect();
-                        item_inp_count.add(batch.len() as u64, &labels);
-                        with_timer!(
-                            write_batch_histogram,
-                            &labels,
-                            unwrap_any!(Python::with_gil(|py| sink
-                                .write_batch(py, batch)
-                                .reraise("error writing output batch")))
-                        );
+                        item_inp_count.add(tmp_incoming.len() as u64, &labels);
+                        Python::with_gil(|py| {
+                            let batch: Vec<PyObject> = tmp_incoming
+                                .drain(..)
+                                .map(|item| item.into_py_object(py))
+                                .collect();
+                            with_timer!(
+                                write_batch_histogram,
+                                &labels,
+                                unwrap_any!(sink
+                                    .write_batch(py, batch)
+                                    .reraise("error writing output batch"))
+                            );
+                        });
 
                         output_session.give(());
                     });

@@ -32,7 +32,8 @@ static PICKLE_MODULE: GILOnceCell<Py<PyModule>> = GILOnceCell::new();
 /// than one operator, so taking the GIL there made workers contend
 /// on it and multi-worker dataflows slowed down. Cloning the [`Arc`]
 /// instead defers the Python incref until the item is unwrapped back
-/// into a [`PyObject`], which happens with the GIL already held.
+/// into a [`PyObject`] via [`Self::into_py_object`], which requires a
+/// [`Python`] GIL token statically.
 /// Dropping the last [`Arc`] without the GIL is fine: PyO3 queues the
 /// decref in its reference pool.
 #[derive(Clone)]
@@ -42,13 +43,11 @@ impl TdPyAny {
     pub(crate) fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny> {
         self.0.bind(py)
     }
-}
 
-/// Only takes the GIL to incref if other clones of this item are
-/// still alive.
-impl From<TdPyAny> for PyObject {
-    fn from(x: TdPyAny) -> Self {
-        Arc::try_unwrap(x.0).unwrap_or_else(|x| Python::with_gil(|py| x.clone_ref(py)))
+    /// Unwrap into a [`PyObject`] using the already-held GIL token;
+    /// only increments the Python refcount if other clones are still alive.
+    pub(crate) fn into_py_object(self, py: Python<'_>) -> PyObject {
+        Arc::try_unwrap(self.0).unwrap_or_else(|x| x.clone_ref(py))
     }
 }
 
@@ -209,4 +208,67 @@ impl TdPyCallable {
 // The function returns one of the possible subclasses instances.
 pub(crate) trait PyConfigClass<S> {
     fn downcast(&self, py: Python) -> PyResult<S>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn td_py_any_clones_across_threads_and_unwraps_with_gil() {
+        pyo3::prepare_freethreaded_python();
+        let (item, base_rc) = Python::with_gil(|py| {
+            let obj: PyObject = py.eval(c"object()", None, None).unwrap().unbind();
+            let sys = py.import("sys").unwrap();
+            let rc: usize = sys
+                .call_method1("getrefcount", (&obj,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            (TdPyAny::from(obj), rc)
+        });
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let cloned = item.clone();
+                std::thread::spawn(move || {
+                    let another = cloned.clone();
+                    drop(another);
+                    cloned
+                })
+            })
+            .collect();
+        let returned: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        Python::with_gil(|py| {
+            let sys = py.import("sys").unwrap();
+            // Shared Arc: cloning across threads never incremented the Python refcount.
+            let rc_shared: usize = sys
+                .call_method1("getrefcount", (item.bind(py),))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(rc_shared, base_rc);
+
+            // Unwrapping a shared clone increments Python refcount by 1.
+            let unwrapped_shared = returned[0].clone().into_py_object(py);
+            let rc_after_shared: usize = sys
+                .call_method1("getrefcount", (&unwrapped_shared,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(rc_after_shared, base_rc + 1);
+            drop(unwrapped_shared);
+
+            // Drop all other Arc clones so `item` is the sole owner.
+            drop(returned);
+            let sole = item.into_py_object(py);
+            let rc_sole: usize = sys
+                .call_method1("getrefcount", (&sole,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(rc_sole, base_rc);
+        });
+    }
 }
