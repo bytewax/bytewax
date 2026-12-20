@@ -8,6 +8,7 @@ set -euo pipefail
 
 KAFKA_VERSION="${KAFKA_VERSION:-4.3.1}"
 SCALA_VERSION="${SCALA_VERSION:-2.13}"
+KAFKA_SHA512="${KAFKA_SHA512:-c7d7b2318cb51aa0c61d3246a51c349210073c5c9b754947ef965a439f2f939e8600f204e134a75ac31faf3829c9370960ef7c6a9886c8a1dbf0339a21f4c54c}"
 KAFKA_DIR="${KAFKA_DIR:-$PWD/.kafka}"
 KAFKA_LOG_DIRS="${KAFKA_LOG_DIRS:-$PWD/.kafka-logs}"
 
@@ -54,6 +55,18 @@ ensure_kafka() {
   done
   if [[ ! -s "/tmp/${tgz}" ]]; then
     echo "Failed to download Apache Kafka ${KAFKA_VERSION}" >&2
+    exit 1
+  fi
+  local actual_sha512 expected_sha512
+  expected_sha512="$(printf '%s' "$KAFKA_SHA512" | tr '[:upper:]' '[:lower:]')"
+  if command -v sha512sum >/dev/null 2>&1; then
+    actual_sha512="$(sha512sum "/tmp/${tgz}" | awk '{print tolower($1)}')"
+  else
+    actual_sha512="$(shasum -a 512 "/tmp/${tgz}" | awk '{print tolower($1)}')"
+  fi
+  if [[ "$actual_sha512" != "$expected_sha512" ]]; then
+    echo "SHA-512 mismatch for ${tgz}: expected ${expected_sha512}, got ${actual_sha512}" >&2
+    rm -f "/tmp/${tgz}"
     exit 1
   fi
   mkdir -p "$(dirname "$KAFKA_DIR")"

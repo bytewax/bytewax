@@ -59,6 +59,5 @@ jobs:
 
   build-wheels:
     uses: ./.github/workflows/build-wheels.yml
-    secrets: inherit
     with:
       run-tests: true
