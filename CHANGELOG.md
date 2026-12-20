@@ -26,9 +26,10 @@ notes on GitHub when we make a new release.__
 
 - Security: the keys of eight eMudhra intermediate CAs were
   compromised in October 2026. The release Docker images now upgrade
-  Debian's `ca-certificates` package (to `20250419~deb12u2` or later),
-  which no longer trusts them; images built on base images that are no
-  longer updated, such as the one for Python 3.9, still trusted them.
+  all installed Debian packages (including `ca-certificates` to
+  `20250419~deb12u2` or later, plus security updates for libraries
+  such as OpenSSL and glibc) so images built on frozen end-of-life
+  Python bases receive current security fixes.
   The lock files for tests and builds pin `certifi` 2026.10.23, which
   drops the `emSign ECC Root CA - G3` root they chain to. Bytewax
   bundles no CA certificates itself: in your own environments, update
