@@ -167,6 +167,7 @@ def _build_flow(
     inp: List[Any],
     out: List[Tuple[str, str, Any]],
     count: bool = False,
+    seen: Optional[List[_Event]] = None,
 ) -> Dataflow:
     flow = Dataflow("test_df")
     # Emit one item per batch. An abort ends the current batch, and
@@ -175,6 +176,8 @@ def _build_flow(
     # late, and unordered windows merge in a different order. With
     # one-item batches the order is the same with and without aborts.
     events: Stream[_Event] = op.input("inp", flow, TestingSource(inp, batch_size=1))
+    if seen is not None:
+        events = op.inspect("seen", events, lambda _step, item: seen.append(item))
     windower = WINDOWERS[windower_name]()
     if count:
         wo = win.count_window("w", events, _clock(), windower, lambda e: e.key)
@@ -222,12 +225,15 @@ def _check_single_abort(
     for i in range(1, len(EVENTS)):
         inp = EVENTS[:i] + [TestingSource.ABORT()] + EVENTS[i:]
         out: List[Any] = []
-        flow = _build_flow(build_op, windower_name, inp, out, count)
+        seen: List[_Event] = []
+        flow = _build_flow(build_op, windower_name, inp, out, count, seen=seen)
         recovery_config = _new_recovery_config(tmp_path / f"abort_{i}")
 
         _run(flow, recovery_config)
+        assert len(seen) == i, f"expected abort after {i} items, saw {len(seen)}"
         _run(flow, recovery_config)
 
+        assert len(seen) == len(EVENTS)
         assert _canon(out) == _canon(expected), f"abort before item {i}"
 
 
@@ -278,3 +284,26 @@ def test_count_window_resume_after_abort_after_every_item(
     tmp_path: Path, windower_name: str
 ) -> None:
     _check_abort_after_every_item(tmp_path, None, windower_name, count=True)
+
+
+@mark.parametrize("windower_name", list(WINDOWERS))
+def test_window_resume_replays_uncommitted_epoch(
+    tmp_path: Path, windower_name: str
+) -> None:
+    expected: List[Any] = []
+    _run(_build_flow(OPS["fold"], windower_name, EVENTS, expected, False), None)
+
+    i = len(EVENTS) // 2
+    inp = EVENTS[:i] + [TestingSource.ABORT()] + EVENTS[i:]
+    out: List[Any] = []
+    seen: List[_Event] = []
+    flow = _build_flow(OPS["fold"], windower_name, inp, out, False, seen=seen)
+    recovery_config = _new_recovery_config(tmp_path / "replay")
+
+    # Large epoch_interval leaves pre-abort items uncommitted so resume replays them.
+    long_epoch = timedelta(seconds=60)
+    run_main(flow, epoch_interval=long_epoch, recovery_config=recovery_config)
+    assert len(seen) == i
+    run_main(flow, epoch_interval=long_epoch, recovery_config=recovery_config)
+    assert len(seen) > len(EVENTS)
+    assert set(map(repr, out)) == set(map(repr, expected))

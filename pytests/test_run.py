@@ -200,6 +200,8 @@ def test_prepare_import_does_not_duplicate_path(tmp_path, clean_syspath):
         ("C:\\proj\\flow.py:flow", ("C:\\proj\\flow.py", "flow")),
         ("c:/proj/flow.py", ("c:/proj/flow.py", "flow")),
         ("D:\\proj\\flow.py:get_flow('x')", ("D:\\proj\\flow.py", "get_flow('x')")),
+        ("\\\\?\\C:\\proj\\flow.py:flow", ("\\\\?\\C:\\proj\\flow.py", "flow")),
+        ("\\\\?\\C:\\proj\\flow.py", ("\\\\?\\C:\\proj\\flow.py", "flow")),
     ],
 )
 def test_split_import_str(import_str, expected):

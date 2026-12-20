@@ -116,6 +116,7 @@ def test_stateful_map_dataclass_state_resumes(tmp_path: Path) -> None:
         # Snapshot after every item, so the resume picks up the state
         # as it was right before the abort.
         run_main(flow, epoch_interval=timedelta(0), recovery_config=recovery_config)
+        assert len(out) == i, f"expected abort after {i} items, got {len(out)}"
         run_main(flow, epoch_interval=timedelta(0), recovery_config=recovery_config)
 
         assert out == expected, f"abort before item {i}"

@@ -39,17 +39,7 @@ def _locate_dataflow(module_name, dataflow_name):
     """
     from bytewax.dataflow import Dataflow
 
-    try:
-        __import__(module_name)
-    except ImportError as ex:
-        # Reraise the ImportError if it occurred within the imported module.
-        # Determine this by checking whether the trace has a depth > 1.
-        if ex.__traceback__ is not None:
-            raise
-        else:
-            msg = f"Could not import {module_name!r}."
-            raise ImportError(msg) from None
-
+    __import__(module_name)
     module = sys.modules[module_name]
 
     # Parse dataflow_name as a single expression to determine if it's a valid
@@ -161,8 +151,9 @@ def _split_import_str(import_str: str) -> Tuple[str, str]:
 
     """
     drive = ""
-    if re.match(r"[A-Za-z]:[\\/]", import_str):
-        drive, import_str = import_str[:2], import_str[2:]
+    m = re.match(r"(?:\\\\\?\\)?[A-Za-z]:[\\/]", import_str)
+    if m:
+        drive, import_str = import_str[: m.end() - 1], import_str[m.end() - 1 :]
     path, _, flow_name = import_str.partition(":")
     return (drive + path, flow_name or "flow")
 

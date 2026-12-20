@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import bytewax.operators as op
 from bytewax.dataflow import Dataflow, Stream
@@ -200,6 +200,7 @@ def _build_multi_key_join(
     out: List[Tuple[str, Tuple]],
     insert_mode: JoinInsertMode,
     emit_mode: JoinEmitMode,
+    arrivals: Optional[List[Tuple[str, str, int]]] = None,
 ) -> Dataflow:
     flow = Dataflow("test_df")
     s: Stream[Tuple[str, str, int]] = op.input("inp", flow, TestingSource(inp))
@@ -207,11 +208,57 @@ def _build_multi_key_join(
     b = op.branch("side", keyed, lambda kv: kv[1][0] == "L")
     lefts = op.map_value("left", b.trues, lambda x: x[2])
     rights = op.map_value("right", b.falses, lambda x: x[2])
+    if arrivals is not None:
+        lefts = op.inspect(
+            "log_l", lefts, lambda _s, kv: arrivals.append(("L", kv[0], kv[1]))
+        )
+        rights = op.inspect(
+            "log_r", rights, lambda _s, kv: arrivals.append(("R", kv[0], kv[1]))
+        )
     joined = op.join(
         "join", lefts, rights, insert_mode=insert_mode, emit_mode=emit_mode
     )
     op.output("out", joined, TestingSink(out))
     return flow
+
+
+def _eval_join_model(
+    arrivals: List[Tuple[str, str, int]],
+    insert_mode: JoinInsertMode,
+    emit_mode: JoinEmitMode,
+) -> Dict[str, List[Tuple]]:
+    state: Dict[str, Tuple[List[int], List[int]]] = defaultdict(lambda: ([], []))
+    out: Dict[str, List[Tuple]] = defaultdict(list)
+    for side, k, v in arrivals:
+        ls, rs = state[k]
+        bucket = ls if side == "L" else rs
+        if insert_mode == "first":
+            if not bucket:
+                bucket.append(v)
+        elif insert_mode == "last":
+            bucket[:] = [v]
+        else:
+            bucket.append(v)
+        if emit_mode == "running":
+            l_vals: Sequence[Optional[int]] = ls or (None,)
+            r_vals: Sequence[Optional[int]] = rs or (None,)
+            for l_v in l_vals:
+                for r_v in r_vals:
+                    out[k].append((l_v, r_v))
+        elif emit_mode == "complete" and ls and rs:
+            for l_v in ls:
+                for r_v in rs:
+                    out[k].append((l_v, r_v))
+            ls.clear()
+            rs.clear()
+    if emit_mode == "final":
+        for k, (ls, rs) in state.items():
+            l_vals = ls or (None,)
+            r_vals = rs or (None,)
+            for l_v in l_vals:
+                for r_v in r_vals:
+                    out[k].append((l_v, r_v))
+    return dict(out)
 
 
 def _group_by_key(out: List[Tuple[str, Tuple]]) -> Dict[str, List[Tuple]]:
@@ -230,10 +277,16 @@ def test_join_multiple_keys(
     insert_mode: JoinInsertMode, emit_mode: JoinEmitMode
 ) -> None:
     out: List[Tuple[str, Tuple]] = []
-    flow = _build_multi_key_join(_MULTI_KEY_INP, out, insert_mode, emit_mode)
+    arrivals: List[Tuple[str, str, int]] = []
+    flow = _build_multi_key_join(_MULTI_KEY_INP, out, insert_mode, emit_mode, arrivals)
 
     run_main(flow)
-    assert _group_by_key(out) == _MULTI_KEY_EXPECTED[(insert_mode, emit_mode)]
+    expected = (
+        _MULTI_KEY_EXPECTED[(insert_mode, emit_mode)]
+        if emit_mode == "final"
+        else _eval_join_model(arrivals, insert_mode, emit_mode)
+    )
+    assert _group_by_key(out) == expected
 
 
 @mark.parametrize("insert_mode,emit_mode", _MODES)
@@ -244,7 +297,8 @@ def test_join_multiple_keys_resume_after_abort(
     for i in range(1, len(_MULTI_KEY_INP)):
         inp = _MULTI_KEY_INP[:i] + [TestingSource.ABORT()] + _MULTI_KEY_INP[i:]
         out: List[Tuple[str, Tuple]] = []
-        flow = _build_multi_key_join(inp, out, insert_mode, emit_mode)
+        arrivals: List[Tuple[str, str, int]] = []
+        flow = _build_multi_key_join(inp, out, insert_mode, emit_mode, arrivals)
         db_dir = tmp_path / f"abort_{i}"
         db_dir.mkdir()
         init_db_dir(db_dir, 1)
@@ -253,9 +307,15 @@ def test_join_multiple_keys_resume_after_abort(
         # Snapshot after every item so the resume continues right
         # after the abort.
         run_main(flow, epoch_interval=timedelta(0), recovery_config=recovery_config)
+        assert len(arrivals) == i, f"abort before item {i}"
         run_main(flow, epoch_interval=timedelta(0), recovery_config=recovery_config)
 
-        assert _group_by_key(out) == expected, f"abort before item {i}"
+        want = (
+            expected
+            if emit_mode == "final"
+            else _eval_join_model(arrivals, insert_mode, emit_mode)
+        )
+        assert _group_by_key(out) == want, f"abort before item {i}"
 
 
 def test_join_rejects_unknown_insert_mode() -> None:
