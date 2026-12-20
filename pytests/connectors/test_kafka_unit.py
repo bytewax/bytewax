@@ -316,7 +316,9 @@ def test_list_parts_one_part_per_topic_partition(fake_admin):
 
     assert src.list_parts() == ["0-a", "1-a", "0-b"]
     (client,) = fake_admin.instances
-    assert client.config == {"bootstrap.servers": "broker:9092", "client.id": "test"}
+    config = dict(client.config)
+    assert callable(config.pop("error_cb"))
+    assert config == {"bootstrap.servers": "broker:9092", "client.id": "test"}
     # Auth callbacks are kicked off before listing topics.
     assert client.polled == [0]
     assert client.listed == [("a", 30.0), ("b", 30.0)]
@@ -587,7 +589,9 @@ def test_sink_build_config(fake_producer):
     sink.build("step", 0, 1)
 
     (producer,) = fake_producer
-    assert producer.config == {"bootstrap.servers": "b1:9092,b2:9092", "acks": "all"}
+    config = dict(producer.config)
+    assert callable(config.pop("error_cb"))
+    assert config == {"bootstrap.servers": "b1:9092,b2:9092", "acks": "all"}
 
 
 def test_sink_write_batch_topic_selection(fake_producer):
@@ -955,6 +959,76 @@ def test_sink_build_rejects_non_callable_on_delivery(fake_producer, on_delivery)
 
     with raises(TypeError, match="on_delivery"):
         sink.build("step", 0, 1)
+
+
+@mark.parametrize("error_cb", ["not callable", None])
+def test_kafka_rejects_non_callable_error_cb(fake_admin, fake_producer, error_cb):
+    with raises(TypeError, match="error_cb"):
+        KafkaSource(["b:9092"], [TOPIC], add_config={"error_cb": error_cb}).list_parts()
+    with raises(TypeError, match="error_cb"):
+        KafkaSink(["b:9092"], TOPIC, add_config={"error_cb": error_cb}).build(
+            "step", 0, 1
+        )
+
+
+def test_source_list_parts_appends_error_cb_and_chains_user_cb(fake_admin):
+    user_errs = []
+    ssl_err = ConfluentKafkaError(ConfluentKafkaError._SSL)
+    all_down = ConfluentKafkaError(ConfluentKafkaError._ALL_BROKERS_DOWN)
+    transport_err = ConfluentKafkaError(ConfluentKafkaError._TRANSPORT)
+
+    orig_list = fake_admin.list_topics
+
+    def failing_list(self, topic, timeout):
+        self.config["error_cb"](ssl_err)
+        self.config["error_cb"](all_down)
+        raise KafkaException(transport_err)
+
+    fake_admin.list_topics = failing_list
+    try:
+        src = KafkaSource(
+            ["b:9092"], [TOPIC], add_config={"error_cb": user_errs.append}
+        )
+        with raises(RuntimeError) as exc_info:
+            src.list_parts()
+    finally:
+        fake_admin.list_topics = orig_list
+
+    assert f"(last broker error: {ssl_err.str()})" in str(exc_info.value)
+    assert user_errs == [ssl_err, all_down]
+
+
+def test_sink_appends_error_cb_and_clears_on_success(fake_producer):
+    user_errs = []
+    ssl_err = ConfluentKafkaError(ConfluentKafkaError._SSL)
+    all_down = ConfluentKafkaError(ConfluentKafkaError._ALL_BROKERS_DOWN)
+    timeout_err = ConfluentKafkaError(ConfluentKafkaError._MSG_TIMED_OUT)
+    invalid_err = ConfluentKafkaError(ConfluentKafkaError.INVALID_RECORD)
+
+    part = KafkaSink(
+        ["b:9092"], TOPIC, add_config={"error_cb": user_errs.append}
+    ).build("step", 0, 1)
+    (producer,) = fake_producer
+
+    # A broker error followed by _ALL_BROKERS_DOWN reports the real cause.
+    producer.config["error_cb"](ssl_err)
+    producer.config["error_cb"](all_down)
+    producer.delivery_error = timeout_err
+    with raises(RuntimeError) as exc_info:
+        part.write_batch([KafkaSinkMessage(b"k", b"v")])
+    assert f"(last broker error: {ssl_err.str()})" in str(exc_info.value)
+    assert user_errs == [ssl_err, all_down]
+
+    # A later successful delivery clears stale broker errors so an unrelated
+    # poison-record failure does not report an old transport error.
+    part2 = KafkaSink(["b:9092"], TOPIC).build("step", 0, 1)
+    producer2 = fake_producer[-1]
+    producer2.config["error_cb"](ssl_err)
+    part2.write_batch([KafkaSinkMessage(b"k1", b"v1")])
+    producer2.delivery_error = invalid_err
+    with raises(RuntimeError) as exc_info2:
+        part2.write_batch([KafkaSinkMessage(b"k2", b"v2")])
+    assert "last broker error" not in str(exc_info2.value)
 
 
 def test_sink_write_batch_raises_without_topic(fake_producer):

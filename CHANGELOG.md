@@ -37,8 +37,8 @@ notes on GitHub when we make a new release.__
 - {py:obj}`~bytewax.connectors.kafka.KafkaSource` no longer blocks
   forever at startup when the brokers are unreachable. It now gives
   up fetching topic metadata after 30 seconds and fails with a
-  `RuntimeError` naming the brokers and topic. See "Startup and
-  Unreachable Brokers" in the Kafka guide.
+  `RuntimeError` naming the brokers, topic, and last broker error. See
+  "Startup and Unreachable Brokers" in the Kafka guide.
 
 - *Behavior change* {py:obj}`~bytewax.connectors.kafka.KafkaSink`
   now fails the dataflow with a `RuntimeError` as soon as a message

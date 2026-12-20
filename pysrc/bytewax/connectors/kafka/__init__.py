@@ -181,8 +181,30 @@ _LIST_TOPICS_TIMEOUT_S = 30.0
 """How long to wait for topic metadata when listing partitions."""
 
 
+def _wrap_error_cb(config: Dict[str, Any]) -> List[ConfluentKafkaError]:
+    last_err: List[ConfluentKafkaError] = []
+    user_error_cb: Optional[Callable[[ConfluentKafkaError], None]] = None
+    if "error_cb" in config:
+        user_error_cb = config["error_cb"]
+        if not callable(user_error_cb):
+            msg = f"`error_cb` in `add_config` must be callable; got {user_error_cb!r}"
+            raise TypeError(msg)
+
+    def _on_error(err: ConfluentKafkaError) -> None:
+        if err.code() != ConfluentKafkaError._ALL_BROKERS_DOWN:
+            last_err[:] = [err]
+        if user_error_cb is not None:
+            user_error_cb(err)
+
+    config["error_cb"] = _on_error
+    return last_err
+
+
 def _list_parts(
-    client: AdminClient, brokers: str, topics: Iterable[str]
+    client: AdminClient,
+    brokers: str,
+    topics: Iterable[str],
+    last_broker_err: Optional[List[ConfluentKafkaError]] = None,
 ) -> Iterable[str]:
     for topic in topics:
         # List topics one-by-one so if auto-create is turned on,
@@ -194,10 +216,15 @@ def _list_parts(
             # before the timeout.
             err = ex.args[0] if ex.args else None
             reason = err.str() if isinstance(err, ConfluentKafkaError) else str(ex)
+            detail = (
+                f" (last broker error: {last_broker_err[0].str()})"
+                if last_broker_err
+                else ""
+            )
             msg = (
                 f"could not fetch metadata for Kafka topic {topic!r} "
                 f"from brokers {brokers!r} within "
-                f"{_LIST_TOPICS_TIMEOUT_S:g} seconds: {reason}"
+                f"{_LIST_TOPICS_TIMEOUT_S:g} seconds: {reason}{detail}"
             )
             raise RuntimeError(msg) from ex
         assert cluster_metadata.topics is not None
@@ -424,16 +451,19 @@ class KafkaSource(
 
     def list_parts(self) -> List[str]:
         """Each Kafka partition is an input partition."""
-        config = {
+        config: Dict[str, Any] = {
             "bootstrap.servers": ",".join(self._brokers),
         }
         config.update(self._add_config)
+        last_err = _wrap_error_cb(config)
         client = AdminClient(config)
         # Workaround for https://github.com/confluentinc/librdkafka/issues/3753#issuecomment-1058272987
         # to start any configured auth callbacks.
         client.poll(0)
 
-        return list(_list_parts(client, config["bootstrap.servers"], self._topics))
+        return list(
+            _list_parts(client, config["bootstrap.servers"], self._topics, last_err)
+        )
 
     def build_part(
         self, step_id: str, for_part: str, resume_state: Optional[int]
@@ -533,12 +563,14 @@ class _KafkaSinkPartition(
         user_on_delivery: Optional[
             Callable[[Optional[ConfluentKafkaError], Any], None]
         ] = None,
+        last_broker_err: Optional[List[ConfluentKafkaError]] = None,
     ) -> None:
         self._producer = producer
         self._topic = topic
         # An `on_delivery` from `add_config`; ours replaces it per
         # message, so call it from ours.
         self._user_on_delivery = user_on_delivery
+        self._last_broker_err = last_broker_err
         self._delivery_err: Optional[Tuple[str, ConfluentKafkaError]] = None
         self._delivery_err_count = 0
         self._failed = False
@@ -566,6 +598,8 @@ class _KafkaSinkPartition(
             self._delivery_err_count += 1
             if self._delivery_err is None:
                 self._delivery_err = (msg.topic(), err)
+        elif self._last_broker_err:
+            self._last_broker_err.clear()
 
     def _raise_on_delivery_err(self) -> None:
         if self._delivery_err is not None:
@@ -574,9 +608,14 @@ class _KafkaSinkPartition(
             self._delivery_err = None
             self._delivery_err_count = 0
             suffix = f" ({count} messages failed)" if count > 1 else ""
+            detail = (
+                f" (last broker error: {self._last_broker_err[0].str()})"
+                if self._last_broker_err
+                else ""
+            )
             msg = (
                 f"failed to deliver a message to Kafka topic {topic!r}: "
-                f"{err.name()}: {err.str()}{suffix}"
+                f"{err.name()}: {err.str()}{suffix}{detail}"
             )
             raise RuntimeError(msg) from KafkaException(err)
 
@@ -749,7 +788,7 @@ class KafkaSink(DynamicSink[KafkaSinkMessage[Optional[bytes], Optional[bytes]]])
         self, _step_id: str, worker_index: int, worker_count: int
     ) -> _KafkaSinkPartition:
         """See ABC docstring."""
-        config = {
+        config: Dict[str, Any] = {
             "bootstrap.servers": ",".join(self._brokers),
         }
         config.update(self._add_config)
@@ -762,6 +801,9 @@ class KafkaSink(DynamicSink[KafkaSinkMessage[Optional[bytes], Optional[bytes]]])
                     f"got {user_on_delivery!r}"
                 )
                 raise TypeError(msg)
+        last_err = _wrap_error_cb(config)
         producer = Producer(config)
 
-        return _KafkaSinkPartition(producer, self._topic, user_on_delivery)
+        return _KafkaSinkPartition(
+            producer, self._topic, user_on_delivery, last_broker_err=last_err
+        )
