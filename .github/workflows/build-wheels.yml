@@ -20,19 +20,24 @@ jobs:
           # rust-cross images publish no dated tags, so they are pinned
           # by digest.
           - target: x86_64
+            runner: ubuntu-24.04
             container: quay.io/pypa/manylinux2014_x86_64:2026.10.16-1
           - target: aarch64
-            container: ghcr.io/rust-cross/manylinux2014-cross@sha256:32c92568ebee8db53e0598c21bcd06a6dd1649d45d507646a8a49313c50325f8
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux2014_aarch64:2026.10.16-1
           - target: armv7
+            runner: ubuntu-24.04
             container: ghcr.io/rust-cross/manylinux2014-cross@sha256:9bd3f47d894bf11bd00a114a79de07916d325802dca7a176e0a1f974ad5e7563
           # pypa/manylinux dropped CPython 3.8 from its images in
-          # pypa/manylinux#1884. This is the last manylinux2014 x86_64
-          # image that still has it, so it overrides the x86_64 pin
-          # above.
+          # pypa/manylinux#1884. Keep the last manylinux2014 images
+          # that still include it.
           - python-version: '3.8'
             target: x86_64
             container: quay.io/pypa/manylinux2014_x86_64:2026.05.07-1
-    runs-on: ubuntu-24.04
+          - python-version: '3.8'
+            target: aarch64
+            container: quay.io/pypa/manylinux2014_aarch64:2026.05.07-1
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/cache@v5
@@ -49,19 +54,67 @@ jobs:
           # target.
           key: ${{ runner.os }}-cargo-manylinux2014-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Setup Python
+        if: ${{ matrix.target != 'armv7' }}
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - uses: astral-sh/setup-uv@v8.1.0
+        if: ${{ matrix.target != 'armv7' }}
         with:
           version: "0.11.11"
       - uses: extractions/setup-just@v4
+        if: ${{ matrix.target != 'armv7' }}
       - name: Prep build venv
+        if: ${{ matrix.target != 'armv7' }}
         shell: bash
         run: |
           uv venv -p ${{ matrix.python-version }} venv/
           . venv/bin/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Compute manylinux image cache key
+        id: img-key
+        shell: bash
+        env:
+          CONTAINER: ${{ matrix.container }}
+        run: |
+          HASH=$(printf '%s' "$CONTAINER" | sha256sum | cut -c1-16)
+          echo "key=manylinux-img-${{ matrix.target }}-${HASH}" >> "$GITHUB_OUTPUT"
+          echo "local_tag=bytewax-manylinux:${HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore manylinux Docker image cache
+        id: cache-img
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/manylinux-image.tar
+          key: ${{ steps.img-key.outputs.key }}
+      - name: Load or pull manylinux Docker image
+        shell: bash
+        env:
+          CONTAINER: ${{ matrix.container }}
+          LOCAL_TAG: ${{ steps.img-key.outputs.local_tag }}
+          TAR: ${{ runner.temp }}/manylinux-image.tar
+        run: |
+          if [[ "${{ steps.cache-img.outputs.cache-hit }}" == "true" ]]; then
+            docker load -i "$TAR"
+            rm -f "$TAR"
+          else
+            docker pull "$CONTAINER"
+            docker tag "$CONTAINER" "$LOCAL_TAG"
+            docker save "$LOCAL_TAG" -o "$TAR"
+          fi
+      - name: Save manylinux Docker image cache
+        if: ${{ steps.cache-img.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/manylinux-image.tar
+          key: ${{ steps.img-key.outputs.key }}
+      - name: Cleanup image tar
+        if: ${{ steps.cache-img.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: rm -f "${{ runner.temp }}/manylinux-image.tar"
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
@@ -73,25 +126,26 @@ jobs:
           # ubuntu-24.04 host and tagged manylinux_2_34, which does not
           # install on older distros.
           manylinux: '2014'
-          container: ${{ matrix.container }}
+          container: ${{ steps.img-key.outputs.local_tag }}
+          docker-options: -e SOURCE_DATE_EPOCH
           # The same maturin as requirements/build-py<version>.txt.
           maturin-version: ${{ contains(fromJSON('["3.13", "3.14"]'), matrix.python-version) && '1.13.3' || '1.5.1' }}
           args: --release --out dist/ -i ${{ matrix.python-version }}
       - name: Cache Apache Kafka
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
         uses: actions/cache@v5
         with:
           path: .kafka
           # Versions are pinned in the script; bumping them busts the cache.
           key: kafka-${{ hashFiles('scripts/ci-kafka.sh') }}-${{ runner.os }}-${{ matrix.target }}
       - name: Start Kafka
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
+        timeout-minutes: 10
         shell: bash
         run: ./scripts/ci-kafka.sh start
       - name: Run Python tests
-        # Only run tests for the host architecture, as aarch64 and
-        # armv7 are cross-compiled on Ubuntu runners.
-        if: ${{ inputs.run-tests && matrix.target == 'x86_64' }}
+        # armv7 is cross-compiled on x86_64; x86_64 and aarch64 run natively.
+        if: ${{ inputs.run-tests && matrix.target != 'armv7' }}
         timeout-minutes: 20
         shell: bash
         env:
@@ -102,13 +156,13 @@ jobs:
           uv pip install -v --no-deps $WHEEL_FILE
           just test-py
       - name: Dump Kafka logs on failure
-        if: ${{ failure() && inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ failure() && inputs.run-tests && matrix.target != 'armv7' }}
         shell: bash
         run: |
           echo '=== broker.log (tail 300) ==='
           tail -300 .kafka-logs/broker.log || true
       - name: Stop Kafka
-        if: ${{ always() && inputs.run-tests && matrix.target == 'x86_64' }}
+        if: ${{ always() && inputs.run-tests && matrix.target != 'armv7' }}
         shell: bash
         run: ./scripts/ci-kafka.sh stop
       - name: Upload wheels
@@ -130,6 +184,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
@@ -144,6 +207,9 @@ jobs:
           uv venv -p ${{ matrix.python-version }} venv/
           . venv/bin/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
@@ -161,6 +227,7 @@ jobs:
           key: kafka-${{ hashFiles('scripts/ci-kafka.sh') }}-${{ runner.os }}-${{ matrix.target }}
       - name: Start Kafka
         if: ${{ inputs.run-tests }}
+        timeout-minutes: 10
         shell: bash
         run: ./scripts/ci-kafka.sh start
       - name: Run Python tests
@@ -223,6 +290,9 @@ jobs:
           uv venv -p ${{ matrix.python-version }} venv/
           venv/Scripts/activate
           uv pip sync --strict requirements/build-py${{ matrix.python-version }}.txt
+      - name: Set SOURCE_DATE_EPOCH
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         env:
