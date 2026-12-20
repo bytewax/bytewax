@@ -298,7 +298,7 @@ struct SerializedSnapshot(StepId, StateKey, SnapshotEpoch, Option<Vec<u8>>);
 /// :arg db_dir: Local filesystem directory to search for recovery
 ///     database partitions.
 ///
-/// :type db_dir: pathlib.Path
+/// :type db_dir: typing.Union[str, pathlib.Path]
 ///
 /// :arg backup_interval: Amount of system time to wait to permanently
 ///     delete a state snapshot after it is no longer needed. You
@@ -1553,7 +1553,7 @@ where
                                 .map(|Snapshot(step_id, state_key, snap_change)| {
                                     let ser_change = match snap_change {
                                         StateChange::Upsert(snap) => {
-                                            let snap = PyObject::from(snap);
+                                            let snap = snap.into_py_object(py);
                                             let bytes = unwrap_any!(|| -> PyResult<Vec<u8>> {
                                                 Ok(pickle
                                                     .bind(py)
