@@ -102,6 +102,15 @@ for longer than the producer's `message.timeout.ms` (5 minutes by
 default), a broker rejects the message, or the topic doesn't exist
 and the brokers don't auto-create topics.
 
+Avoid setting `message.timeout.ms=0` (infinite): with unreachable
+brokers, `write_batch` will then wait indefinitely instead of failing.
+Also note that a permanent per-message rejection (such as a `None` key
+on a compacted topic, `INVALID_RECORD`) fails the batch and, with
+recovery enabled, will fail again on resume unless the poison record
+is filtered or transformed upstream; validate records before writing
+them to {py:obj}`~bytewax.connectors.kafka.KafkaSink` if permanent
+rejections can occur.
+
 The sink only sees the failures the brokers report. With `acks=0` in
 `add_config` brokers don't confirm writes, so a message lost on the
 way counts as delivered; keep the default `acks=all` for

@@ -43,7 +43,18 @@ kop.output("kafka-out", processed, brokers=brokers, topic="out-topic")
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Generic, Iterable, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 from confluent_kafka import (
     OFFSET_BEGINNING,
@@ -85,8 +96,7 @@ V2 = TypeVar("V2")
 # is also global.
 BYTEWAX_CONSUMER_LAG_GAUGE = Gauge(
     "bytewax_kafka_consumer_lag",
-    "Difference between last offset on the broker "
-    "and the currently consumed offset.",
+    "Difference between last offset on the broker and the currently consumed offset.",
     ["step_id", "topic", "partition"],
 )
 
@@ -304,7 +314,7 @@ class _KafkaSourcePartition(
                 elif self._raise_on_errors:
                     # Discard all the messages in this batch too
                     err_msg = (
-                        f"error consuming from Kafka topic {self._topic!r}: " f"{error}"
+                        f"error consuming from Kafka topic {self._topic!r}: {error}"
                     )
                     raise RuntimeError(err_msg)
 
@@ -516,13 +526,21 @@ _CLOSE_FLUSH_S = 5.0
 class _KafkaSinkPartition(
     StatelessSinkPartition[KafkaSinkMessage[Optional[bytes], Optional[bytes]]]
 ):
-    def __init__(self, producer, topic, user_on_delivery=None):
+    def __init__(
+        self,
+        producer: Producer,
+        topic: Optional[str],
+        user_on_delivery: Optional[
+            Callable[[Optional[ConfluentKafkaError], Any], None]
+        ] = None,
+    ) -> None:
         self._producer = producer
         self._topic = topic
         # An `on_delivery` from `add_config`; ours replaces it per
         # message, so call it from ours.
         self._user_on_delivery = user_on_delivery
         self._delivery_err: Optional[Tuple[str, ConfluentKafkaError]] = None
+        self._delivery_err_count = 0
         self._failed = False
         self._closing = False
         self._close_err: Optional[BaseException] = None
@@ -544,14 +562,22 @@ class _KafkaSinkPartition(
                 # served. `close` logs the first error.
                 if self._close_err is None:
                     self._close_err = ex
-        if err is not None and self._delivery_err is None:
-            self._delivery_err = (msg.topic(), err)
+        if err is not None:
+            self._delivery_err_count += 1
+            if self._delivery_err is None:
+                self._delivery_err = (msg.topic(), err)
 
     def _raise_on_delivery_err(self) -> None:
         if self._delivery_err is not None:
             topic, err = self._delivery_err
+            count = self._delivery_err_count
             self._delivery_err = None
-            msg = f"failed to deliver a message to Kafka topic {topic!r}: {err.str()}"
+            self._delivery_err_count = 0
+            suffix = f" ({count} messages failed)" if count > 1 else ""
+            msg = (
+                f"failed to deliver a message to Kafka topic {topic!r}: "
+                f"{err.name()}: {err.str()}{suffix}"
+            )
             raise RuntimeError(msg) from KafkaException(err)
 
     def _produce(
@@ -606,6 +632,7 @@ class _KafkaSinkPartition(
 
                 self._produce(msg, topic)
                 self._producer.poll(0)
+                self._raise_on_delivery_err()
             # Every item must be delivered before returning so the
             # epoch isn't committed with lost output; a failure fails
             # the dataflow and, with recovery, resuming re-sends it.
@@ -638,10 +665,25 @@ class _KafkaSinkPartition(
                 # `message.timeout.ms` for it. `purge` doesn't wait
                 # either; `flush` with a timeout serves the purged
                 # messages' delivery reports.
+                queued = len(self._producer)
                 self._producer.purge()
-                self._producer.flush(_CLOSE_FLUSH_S)
+                remaining = self._producer.flush(_CLOSE_FLUSH_S)
+                if queued or remaining:
+                    _logger.warning(
+                        "purged %d queued Kafka messages on close (%d still pending)",
+                        queued,
+                        remaining,
+                    )
             else:
                 self._producer.flush()
+                if self._delivery_err is not None:
+                    topic, err = self._delivery_err
+                    _logger.error(
+                        "Kafka delivery failed during close for topic %r: %s: %s",
+                        topic,
+                        err.name(),
+                        err.str(),
+                    )
         except BaseException as ex:
             if self._close_err is None:
                 self._close_err = ex
