@@ -100,6 +100,24 @@ def test_setup_tracing_second_call_keeps_first_exporter():
     assert connections, "the first tracer no longer exports"
 
 
+def test_setup_tracing_second_call_with_bad_url_raises_already_set_up():
+    out = _run(
+        """
+        from bytewax.tracing import OtlpTracingConfig, setup_tracing
+
+        _first = setup_tracing()
+        try:
+            setup_tracing(OtlpTracingConfig(service_name="x", url="::bad::"))
+        except RuntimeError as ex:
+            print(ex)
+        else:
+            print("did not raise")
+        """
+    )
+
+    assert "tracing is already set up in this process" in out
+
+
 def test_setup_tracing_raises_on_bad_config():
     out = _run(
         """

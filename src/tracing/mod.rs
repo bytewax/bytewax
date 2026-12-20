@@ -198,6 +198,9 @@ fn setup_tracing(
     tracing_config: Option<Py<TracingConfig>>,
     log_level: Option<String>,
 ) -> PyResult<Bound<'_, BytewaxTracer>> {
+    if tracing::dispatcher::has_been_set() {
+        return Err(tracked_err::<PyRuntimeError>(ALREADY_SET_UP));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
