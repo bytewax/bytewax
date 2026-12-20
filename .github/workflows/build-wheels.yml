@@ -7,6 +7,10 @@ on:
         description: "Run Python tests against the built wheels on host arch."
         type: boolean
         default: true
+      cargo-version:
+        description: "Override [package].version in Cargo.toml and Cargo.lock (RC builds only)."
+        type: string
+        default: ""
 
 jobs:
   linux:
@@ -38,6 +42,10 @@ jobs:
           # keep these caches apart from the old host-built ones and per
           # target.
           key: ${{ runner.os }}-cargo-manylinux2014-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Set RC version in Cargo manifests
+        if: ${{ inputs.cargo-version != '' }}
+        shell: bash
+        run: python3 scripts/set-cargo-version.py "${{ inputs.cargo-version }}"
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
@@ -124,6 +132,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Set RC version in Cargo manifests
+        if: ${{ inputs.cargo-version != '' }}
+        shell: bash
+        run: python scripts/set-cargo-version.py "${{ inputs.cargo-version }}"
       - uses: astral-sh/setup-uv@v8.1.0
         with:
           version: "0.11.11"
@@ -203,6 +215,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Set RC version in Cargo manifests
+        if: ${{ inputs.cargo-version != '' }}
+        shell: bash
+        run: python scripts/set-cargo-version.py "${{ inputs.cargo-version }}"
       - uses: astral-sh/setup-uv@v8.1.0
         with:
           version: "0.11.11"
