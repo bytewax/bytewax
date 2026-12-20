@@ -9,7 +9,6 @@ jobs:
   build-wheels:
     if: "startsWith(github.ref, 'refs/tags/')"
     uses: ./.github/workflows/build-wheels.yml
-    secrets: inherit
     with:
       # Tests already ran on `main` when the tagged commit landed.
       # CD just needs the wheels.
